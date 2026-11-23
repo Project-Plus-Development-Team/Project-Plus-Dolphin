@@ -6,6 +6,8 @@
 #include <SFML/Network/Packet.hpp>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,6 +22,7 @@
 #include "Common/SPSCQueue.h"
 #include "Common/TraversalClient.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/SyncIdentifier.h"
 #include "InputCommon/GCPadStatus.h"
 
@@ -42,6 +45,25 @@ struct SerializedWiimoteState;
 
 namespace NetPlay
 {
+u32 GetGekkoInputDelayForPing(u32 ping_ms, u32 reduction = 2);
+
+struct ManagedNetPlayConfig
+{
+  std::string game_name;
+  std::string rendezvous_address;
+  std::string match_id;
+  std::string player_id;
+  std::string rendezvous_token;
+  std::string session_fingerprint;
+  int seat = 0;
+  int player_count = 0;
+  bool coordinator = false;
+  u32 input_delay_reduction = 2;
+  bool auto_input_delay = true;
+  std::vector<Rollback::ControllerType> controller_types;
+  Rollback::GekkoSessionOptions rollback_options;
+};
+
 class NetPlayUI
 {
 public:
@@ -117,11 +139,17 @@ public:
   void SendAsync(sf::Packet&& packet, u8 channel_id = DEFAULT_CHANNEL);
 
   NetPlayClient(const std::string& address, const u16 port, NetPlayUI* dialog, std::string name,
-                const NetTraversalConfig& traversal_config);
+                const NetTraversalConfig& traversal_config,
+                const ManagedNetPlayConfig* managed_config = nullptr);
   ~NetPlayClient() override;
 
   std::vector<const Player*> GetPlayers();
+  u32 GetPlayersMaxPing();
   const NetSettings& GetNetSettings() const;
+  const std::vector<std::string>& GetManagedRollbackEndpoints() const
+  {
+    return m_managed_rollback_endpoints;
+  }
 
   // Called from the GUI thread.
   bool IsConnected() const { return m_is_connected; }
@@ -133,6 +161,7 @@ public:
   void SendChatMessage(const std::string& msg);
   void RequestStopGame();
   void SendPowerButtonEvent();
+  bool RunSynchronizedPresentationChange(const std::function<void()>& change);
   void RequestGolfControl(PlayerId pid);
   void RequestGolfControl();
   std::string GetCurrentGolfer();
@@ -169,7 +198,7 @@ public:
 
   static void SendTimeBase();
   bool DoAllPlayersHaveGame();
-  
+
   void AdjustPlayerPadBufferSize(u32 buffer);
 
   // the number of ticks in-between frames
@@ -242,6 +271,7 @@ protected:
   ENetHost* m_client = nullptr;
   ENetPeer* m_server = nullptr;
   std::thread m_thread;
+  std::vector<std::string> m_managed_rollback_endpoints;
 
   SyncIdentifier m_selected_game;
   Common::Flag m_is_running{false};
@@ -298,7 +328,6 @@ private:
   void SendGameStatus();
   void ComputeGameDigest(const SyncIdentifier& sync_identifier);
   void DisplayPlayersPing();
-  u32 GetPlayersMaxPing() const;
 
   void OnData(sf::Packet& packet);
   void OnPlayerJoin(sf::Packet& packet);
@@ -316,6 +345,8 @@ private:
   void OnWiimoteData(sf::Packet& packet);
   void OnPadBufferMinimum(sf::Packet& packet);
   void OnPadBufferPlayer(sf::Packet& packet);
+  void OnGekkoInputDelay(sf::Packet& packet);
+  void OnGekkoAutoPing(sf::Packet& packet);
   void OnHostInputAuthority(sf::Packet& packet);
   void OnGolfSwitch(sf::Packet& packet);
   void OnGolfPrepare(sf::Packet& packet);
@@ -324,6 +355,10 @@ private:
   void OnStartGame(sf::Packet& packet);
   void OnStopGame(sf::Packet& packet);
   void OnPowerButton();
+  void OnPresentationPauseBegin(sf::Packet& packet);
+  void OnPresentationPauseReady(sf::Packet& packet);
+  void OnPresentationPauseEnd(sf::Packet& packet);
+  void OnPresentationPauseReject(sf::Packet& packet);
   void OnPing(sf::Packet& packet);
   void OnPlayerPingData(sf::Packet& packet);
   void OnDesyncDetected(sf::Packet& packet);
@@ -346,12 +381,14 @@ private:
   void OnGameDigestAbort();
 
   bool m_is_connected = false;
+  std::optional<ManagedNetPlayConfig> m_managed_config;
   ConnectionState m_connection_state = ConnectionState::Failure;
 
   PlayerId m_pid = 0;
   NetSettings m_net_settings{};
   std::map<PlayerId, Player> m_players;
   std::string m_host_spec;
+  std::vector<std::string> m_rollback_player_endpoints;
   std::string m_player_name;
   bool m_connecting = false;
   Common::TraversalClient* m_traversal_client = nullptr;
@@ -377,6 +414,20 @@ private:
   std::unique_ptr<IOS::HLE::FS::FileSystem> m_wii_sync_fs;
   std::vector<u64> m_wii_sync_titles;
   std::string m_wii_sync_redirect_folder;
+  // Wii sync data is consumed by BootSessionData. Require SetWiiSyncData to run again before
+  // every subsequent boot instead of silently falling back to each peer's configured NAND.
+  bool m_wii_sync_data_ready = false;
+
+  std::mutex m_presentation_pause_mutex;
+  std::condition_variable m_presentation_pause_cv;
+  std::thread m_presentation_pause_thread;
+  u32 m_presentation_pause_generation = 0;
+  PlayerId m_presentation_pause_requester = 0;
+  bool m_presentation_pause_active = false;
+  bool m_presentation_pause_ready = false;
+  bool m_presentation_pause_aborted = false;
+  bool m_presentation_pause_request_rejected = false;
+  bool m_paused_by_presentation = false;
 };
 
 void NetPlay_Enable(NetPlayClient* const np);

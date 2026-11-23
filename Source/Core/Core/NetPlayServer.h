@@ -5,6 +5,7 @@
 
 #include <SFML/Network/Packet.hpp>
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,13 @@ namespace NetPlay
 class NetPlayUI;
 struct SaveSyncInfo;
 
+struct ManagedNetPlayHostConfig
+{
+  std::string match_id;
+  std::vector<std::string> player_ids;
+  std::string session_fingerprint;
+};
+
 class NetPlayServer : public Common::TraversalClientClient
 {
 public:
@@ -40,7 +48,8 @@ public:
                             const std::string& title = "");
 
   NetPlayServer(u16 port, bool forward_port, NetPlayUI* dialog,
-                const NetTraversalConfig& traversal_config);
+                const NetTraversalConfig& traversal_config,
+                std::optional<ManagedNetPlayHostConfig> managed_config = std::nullopt);
   ~NetPlayServer() override;
 
   bool ChangeGame(const SyncIdentifier& sync_identifier, const std::string& netplay_name);
@@ -56,6 +65,8 @@ public:
 
   PadMappingArray GetPadMapping() const;
   void SetPadMapping(const PadMappingArray& mappings);
+  void SetManagedRollbackEndpoints(std::vector<std::string> endpoints);
+  void SetManagedGeckoCodesPath(std::string path);
 
   GBAConfigArray GetGBAConfig() const;
   void SetGBAConfig(const GBAConfigArray& configs, bool update_rom);
@@ -64,6 +75,8 @@ public:
   void SetWiimoteMapping(const PadMappingArray& mappings);
 
   void AdjustMinimumPadBufferSize(unsigned int size);
+  void SetGekkoInputDelay(unsigned int delay);
+  void SetManagedGekkoPing(unsigned int ping);
   void SetHostInputAuthority(bool enable);
 
   void KickPlayer(PlayerId player);
@@ -138,6 +151,7 @@ private:
   ConnectionError OnConnect(ENetPeer* socket, sf::Packet& received_packet);
   unsigned int OnDisconnect(const Client& player);
   unsigned int OnData(sf::Packet& packet, Client& player);
+  void EndPresentationPause();
 
   void OnTraversalStateChanged() override;
   void OnConnectReady(ENetAddress) override {}
@@ -170,6 +184,11 @@ private:
   u32 m_current_game = 0;
   unsigned int m_minimum_buffer_size = 0;
   PadMappingArray m_pad_map;
+  std::vector<std::string> m_managed_rollback_endpoints;
+  std::string m_managed_match_id;
+  std::vector<std::string> m_managed_player_ids;
+  std::string m_managed_session_fingerprint;
+  std::string m_managed_gecko_codes_path;
   GBAConfigArray m_gba_config;
   PadMappingArray m_wiimote_map;
   unsigned int m_save_data_synced_players = 0;
@@ -185,6 +204,10 @@ private:
 
   std::unordered_map<u32, std::vector<std::pair<PlayerId, u64>>> m_timebase_by_frame;
   bool m_desync_detected = false;
+  u32 m_presentation_pause_generation = 0;
+  PlayerId m_presentation_pause_requester = 0;
+  std::unordered_set<PlayerId> m_presentation_pause_acks;
+  std::chrono::steady_clock::time_point m_presentation_pause_deadline{};
 
   struct
   {
@@ -193,6 +216,7 @@ private:
     std::recursive_mutex players;
     std::recursive_mutex async_queue_write;
     std::recursive_mutex chunked_data_queue_write;
+    std::mutex chunked_data_complete;
   } m_crit;
 
   Common::SPSCQueue<AsyncQueueEntry> m_async_queue;

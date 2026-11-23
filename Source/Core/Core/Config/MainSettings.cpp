@@ -207,6 +207,17 @@ const Info<bool> MAIN_WII_SD_CARD{{System::Main, "Core", "WiiSDCard"}, true};
 const Info<bool> MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC{
     {System::Main, "Core", "WiiSDCardEnableFolderSync"}, false};
 const Info<u64> MAIN_WII_SD_CARD_FILESIZE{{System::Main, "Core", "WiiSDCardFilesize"}, 0};
+const Info<bool> MAIN_SAVE_NETPLAY_REPLAYS{{System::Main, "Core", "SaveNetplayReplays"}, true};
+const Info<std::string> MAIN_NETPLAY_REPLAY_GAME{
+    {System::Main, "Core", "NetplayReplayGame"}, "Brawl"};
+const Info<std::string> MAIN_NETPLAY_REPLAY_PLAYERS{
+    {System::Main, "Core", "NetplayReplayPlayers"}, ""};
+const Info<std::string> MAIN_NETPLAY_REPLAY_DIRECTORY{
+    {System::Main, "Core", "NetplayReplayDirectory"}, ""};
+const Info<std::string> MAIN_REPLAY_PLAYBACK_FILE{
+    {System::Main, "Core", "ReplayPlaybackFile"}, ""};
+const Info<bool> MAIN_REPLAY_PLAYBACK_PROJECT_PLUS{
+    {System::Main, "Core", "ReplayPlaybackProjectPlus"}, false};
 const Info<bool> MAIN_WII_KEYBOARD{{System::Main, "Core", "WiiKeyboard"}, false};
 const Info<bool> MAIN_WIIMOTE_CONTINUOUS_SCANNING{
     {System::Main, "Core", "WiimoteContinuousScanning"}, false};
@@ -281,7 +292,7 @@ const Info<u32> MAIN_CUSTOM_RTC_VALUE{{System::Main, "Core", "CustomRTCValue"},
 const Info<DiscIO::Region> MAIN_FALLBACK_REGION{{System::Main, "Core", "FallbackRegion"},
                                                 DiscIO::Region::NTSC_U};
 const Info<bool> MAIN_AUTO_DISC_CHANGE{{System::Main, "Core", "AutoDiscChange"}, false};
-const Info<bool> MAIN_ALLOW_SD_WRITES{{System::Main, "Core", "WiiSDCardAllowWrites"}, true};
+const Info<bool> MAIN_ALLOW_SD_WRITES{{System::Main, "Core", "WiiSDCardAllowWrites"}, false};
 const Info<bool> MAIN_ENABLE_SAVESTATES{{System::Main, "Core", "EnableSaveStates"}, false};
 const Info<bool> MAIN_REAL_WII_REMOTE_REPEAT_REPORTS{
     {System::Main, "Core", "RealWiiRemoteRepeatReports"}, true};

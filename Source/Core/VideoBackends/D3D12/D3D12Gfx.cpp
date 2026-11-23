@@ -375,10 +375,16 @@ bool Gfx::BindBackbuffer(const ClearColor& clear_color)
 void Gfx::CheckForSwapChainChanges()
 {
   const bool surface_changed = g_presenter->SurfaceChangedTestAndClear();
-  const bool surface_resized =
-      g_presenter->SurfaceResizedTestAndClear() || m_swap_chain->CheckForFullscreenChange();
-  if (!surface_changed && !surface_resized)
+  const bool surface_resized = g_presenter->SurfaceResizedTestAndClear();
+  const bool fullscreen_changed = m_swap_chain->CheckForFullscreenChange();
+  if (!surface_changed && !surface_resized && !fullscreen_changed)
     return;
+
+  INFO_LOG_FMT(VIDEO,
+               "D3D12 swap-chain transition: surface_changed={}, resized={}, fullscreen_changed={}, "
+               "before={}x{}",
+               surface_changed, surface_resized, fullscreen_changed, m_swap_chain->GetWidth(),
+               m_swap_chain->GetHeight());
 
   // The swap chain could be in use from a previous frame.
   WaitForGPUIdle();
@@ -392,6 +398,8 @@ void Gfx::CheckForSwapChainChanges()
   }
 
   g_presenter->SetBackbuffer(m_swap_chain->GetWidth(), m_swap_chain->GetHeight());
+  INFO_LOG_FMT(VIDEO, "D3D12 swap-chain transition complete: {}x{}",
+               m_swap_chain->GetWidth(), m_swap_chain->GetHeight());
 }
 
 void Gfx::PresentBackbuffer()

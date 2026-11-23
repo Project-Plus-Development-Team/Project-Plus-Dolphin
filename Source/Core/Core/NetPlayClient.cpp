@@ -42,9 +42,11 @@
 #include "Core/Config/SessionSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
 #include "Core/GeckoCode.h"
 #include "Core/HW/EXI/EXI.h"
 #include "Core/HW/EXI/EXI_DeviceIPL.h"
+#include "Core/Rollback/GekkoRollback.h"
 #ifdef HAS_LIBMGBA
 #include "Core/HW/GBACore.h"
 #endif
@@ -77,6 +79,14 @@ namespace NetPlay
 {
 using namespace WiimoteCommon;
 
+u32 GetGekkoInputDelayForPing(const u32 ping_ms, const u32 reduction)
+{
+  const u64 network_frames = (static_cast<u64>(ping_ms) * 3 + 50) / 100;
+  const int delay =
+      static_cast<int>(network_frames) - static_cast<int>(std::min(reduction, 60u));
+  return static_cast<u32>(std::clamp(delay, 1, 60));
+}
+
 static std::mutex crit_netplay_client;
 NetPlayClient* netplay_client = nullptr;
 static bool s_si_poll_batching = false;
@@ -87,6 +97,9 @@ NetPlayClient::~NetPlayClient()
   // not perfect
   if (m_is_running.IsSet())
     StopGame();
+
+  if (m_presentation_pause_thread.joinable())
+    m_presentation_pause_thread.join();
 
   if (m_is_connected)
   {
@@ -112,6 +125,7 @@ NetPlayClient::~NetPlayClient()
   }
   if (m_client)
   {
+    Common::ENet::UnregisterRollbackSocket(m_client);
     enet_host_destroy(m_client);
     m_client = nullptr;
   }
@@ -124,9 +138,13 @@ NetPlayClient::~NetPlayClient()
 
 // called from ---GUI--- thread
 NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlayUI* dialog,
-                             std::string name, const NetTraversalConfig& traversal_config)
+                             std::string name, const NetTraversalConfig& traversal_config,
+                             const ManagedNetPlayConfig* managed_config)
     : m_dialog(dialog), m_player_name(std::move(name))
 {
+  if (managed_config)
+    m_managed_config = *managed_config;
+  m_host_spec = address;
   ClearBuffers();
 
   if (!traversal_config.use_traversal)
@@ -141,10 +159,56 @@ NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlay
     }
 
     m_client->mtu = std::min(m_client->mtu, NetPlay::MAX_ENET_MTU);
+    m_client->intercept = Common::ENet::InterceptCallback;
+    Common::ENet::RegisterRollbackSocket(m_client, false);
+
+    std::string connect_address = address;
+    u16 connect_port = port;
+    if (managed_config)
+    {
+      std::string rendezvous_error;
+      const auto manifest = Common::ENet::RunRendezvous(
+          managed_config->rendezvous_address, managed_config->match_id, managed_config->player_id,
+          managed_config->rendezvous_token, managed_config->player_count,
+          !managed_config->coordinator, std::chrono::seconds(30), &rendezvous_error);
+      if (!manifest)
+      {
+        m_dialog->OnConnectionError(
+            fmt::format("Brawlback rendezvous failed: {}", rendezvous_error));
+        return;
+      }
+
+      m_managed_rollback_endpoints.resize(static_cast<size_t>(managed_config->player_count) + 1);
+      for (const Common::ENet::RendezvousPlayer& player : manifest->players)
+      {
+        std::array<char, 64> endpoint_host{};
+        if (player.seat < 1 || player.seat > managed_config->player_count ||
+            enet_address_get_host_ip(&player.endpoint, endpoint_host.data(),
+                                     endpoint_host.size()) != 0)
+        {
+          m_dialog->OnConnectionError(_trans("The matchmaking server returned an invalid peer."));
+          return;
+        }
+        m_managed_rollback_endpoints[player.seat] =
+            fmt::format("{}:{}", endpoint_host.data(), player.endpoint.port);
+        if (player.seat == 1 && !managed_config->coordinator)
+        {
+          connect_address = endpoint_host.data();
+          connect_port = player.endpoint.port;
+        }
+      }
+      if (m_managed_rollback_endpoints[1].empty())
+      {
+        m_dialog->OnConnectionError(_trans("The matchmaking manifest has no coordinator."));
+        return;
+      }
+      INFO_LOG_FMT(NETPLAY, "Brawlback rendezvous completed for match {} as seat {}",
+                   managed_config->match_id, managed_config->seat);
+    }
 
     ENetAddress addr;
-    enet_address_set_host(&addr, address.c_str());
-    addr.port = port;
+    enet_address_set_host(&addr, connect_address.c_str());
+    addr.port = connect_port;
 
     m_server = enet_host_connect(m_client, &addr, CHANNEL_COUNT, 0);
 
@@ -164,6 +228,14 @@ NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlay
     {
       if (Connect())
       {
+        if (managed_config && m_pid != managed_config->seat)
+        {
+          m_dialog->OnConnectionError(
+              fmt::format("The managed lobby assigned seat {}, but matchmaking assigned seat {}.",
+                          m_pid, managed_config->seat));
+          Disconnect();
+          return;
+        }
         m_client->intercept = Common::ENet::InterceptCallback;
         m_thread = std::thread(&NetPlayClient::ThreadFunc, this);
       }
@@ -195,7 +267,6 @@ NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlay
     if (m_traversal_client->HasFailed())
       m_traversal_client->ReconnectToServer();
     m_traversal_client->m_Client = this;
-    m_host_spec = address;
     m_connection_state = ConnectionState::WaitingForTraversalClientConnection;
     OnTraversalStateChanged();
     m_connecting = true;
@@ -247,6 +318,14 @@ bool NetPlayClient::Connect()
   packet << Common::GetScmRevGitStr();
   packet << Common::GetNetplayDolphinVer();
   packet << m_player_name;
+  packet << m_managed_config.has_value();
+  if (m_managed_config)
+  {
+    packet << m_managed_config->match_id;
+    packet << m_managed_config->player_id;
+    packet << static_cast<u8>(m_managed_config->seat);
+    packet << m_managed_config->session_fingerprint;
+  }
   Send(packet);
   enet_host_flush(m_client);
   sf::Packet rpac;
@@ -289,6 +368,12 @@ bool NetPlayClient::Connect()
     case ConnectionError::NameTooLong:
       m_dialog->OnConnectionError(_trans("Nickname is too long."));
       break;
+    case ConnectionError::ManagedSessionMismatch:
+      m_dialog->OnConnectionError(_trans("This player is not part of the managed match roster."));
+      break;
+    case ConnectionError::ManagedSeatUnavailable:
+      m_dialog->OnConnectionError(_trans("The assigned managed match seat is already occupied."));
+      break;
     default:
       m_dialog->OnConnectionError(_trans("The server sent an unknown error message."));
       break;
@@ -314,6 +399,7 @@ bool NetPlayClient::Connect()
     m_dialog->Update();
 
     m_is_connected = true;
+    Common::ENet::RegisterRollbackSocket(m_client, false);
 
     return true;
   }
@@ -325,21 +411,14 @@ void NetPlayClient::AdjustPlayerPadBufferSize(u32 buffer)
   std::lock_guard<std::recursive_mutex> lkp(m_crit.players);
 
   m_local_player->buffer = buffer;
-  if (m_local_player->buffer < m_minimum_buffer_size)
-    m_local_player->buffer = m_minimum_buffer_size;
+  Rollback::SetGekkoLocalDelay(static_cast<int>(buffer));
 
+  // Publish the local GekkoNet input delay independently of Dolphin's legacy network mode.
+  sf::Packet spac;
+  spac << MessageID::PadBufferPlayer;
+  spac << m_local_player->buffer;
+  SendAsync(std::move(spac));
 
-	 // not needed on clients with host input authority
-  if (!m_host_input_authority)
-  {
-    // tell clients to change buffer size
-    sf::Packet spac;
-    spac << MessageID::PadBufferPlayer;
-    spac << m_local_player->buffer;
-
-    SendAsync(std::move(spac));
-  }
-  
   m_dialog->OnPlayerPadBufferChanged(m_local_player->buffer);
 }
 
@@ -371,7 +450,7 @@ void NetPlayClient::OnData(sf::Packet& packet)
   MessageID mid;
   packet >> mid;
 
-  INFO_LOG_FMT(NETPLAY, "Got server message: {:x}", static_cast<u8>(mid));
+  DEBUG_LOG_FMT(NETPLAY, "Got server message: {:x}", static_cast<u8>(mid));
 
   switch (mid)
   {
@@ -430,9 +509,17 @@ void NetPlayClient::OnData(sf::Packet& packet)
   case MessageID::PadBufferMinimum:
     OnPadBufferMinimum(packet);
     break;
-    
+
   case MessageID::PadBufferPlayer:
     OnPadBufferPlayer(packet);
+    break;
+
+  case MessageID::GekkoInputDelay:
+    OnGekkoInputDelay(packet);
+    break;
+
+  case MessageID::GekkoAutoPing:
+    OnGekkoAutoPing(packet);
     break;
 
   case MessageID::HostInputAuthority:
@@ -466,6 +553,22 @@ void NetPlayClient::OnData(sf::Packet& packet)
 
   case MessageID::PowerButton:
     OnPowerButton();
+    break;
+
+  case MessageID::PresentationPauseBegin:
+    OnPresentationPauseBegin(packet);
+    break;
+
+  case MessageID::PresentationPauseReady:
+    OnPresentationPauseReady(packet);
+    break;
+
+  case MessageID::PresentationPauseEnd:
+    OnPresentationPauseEnd(packet);
+    break;
+
+  case MessageID::PresentationPauseReject:
+    OnPresentationPauseReject(packet);
     break;
 
   case MessageID::Ping:
@@ -577,7 +680,8 @@ void NetPlayClient::OnChunkedDataStart(sf::Packet& packet)
   packet >> title;
   const u64 data_size = Common::PacketReadU64(packet);
 
-  INFO_LOG_FMT(NETPLAY, "Starting data chunk {}.", cid);
+  NOTICE_LOG_FMT(NETPLAY, "Save sync transport: receiving chunk {} ('{}', {} bytes).", cid,
+                 title, data_size);
 
   m_chunked_data_receive_queue.emplace(cid, sf::Packet{});
 
@@ -598,7 +702,8 @@ void NetPlayClient::OnChunkedDataEnd(sf::Packet& packet)
     return;
   }
 
-  INFO_LOG_FMT(NETPLAY, "Ending data chunk {}.", cid);
+  NOTICE_LOG_FMT(NETPLAY, "Save sync transport: chunk {} complete ({} bytes received).", cid,
+                 data_packet_iter->second.getDataSize());
 
   auto& data_packet = data_packet_iter->second;
   OnData(data_packet);
@@ -789,24 +894,41 @@ void NetPlayClient::OnPadBufferMinimum(sf::Packet& packet)
 {
   u32 size = 0;
   packet >> size;
-  
+
   m_minimum_buffer_size = size;
-    m_dialog->OnMinimumPadBufferChanged(size);
-
-    if (m_local_player->buffer < m_minimum_buffer_size)
-      AdjustPlayerPadBufferSize(m_minimum_buffer_size);
+  m_dialog->OnMinimumPadBufferChanged(size);
 }
-
 
 void NetPlayClient::OnPadBufferPlayer(sf::Packet& packet)
 {
-    PlayerId pid;
-    packet >> pid;
+  PlayerId pid;
+  packet >> pid;
 
-    {
-      std::lock_guard<std::recursive_mutex> lkp(m_crit.players);
-      packet >> m_players[pid].buffer;
-    }
+  {
+    std::lock_guard<std::recursive_mutex> lkp(m_crit.players);
+    packet >> m_players[pid].buffer;
+  }
+}
+
+void NetPlayClient::OnGekkoInputDelay(sf::Packet& packet)
+{
+  u32 delay = 0;
+  packet >> delay;
+  AdjustPlayerPadBufferSize(std::min(delay, 60u));
+}
+
+void NetPlayClient::OnGekkoAutoPing(sf::Packet& packet)
+{
+  u32 ping = 0;
+  packet >> ping;
+  if (!m_managed_config || !m_managed_config->auto_input_delay)
+    return;
+
+  const u32 delay =
+      GetGekkoInputDelayForPing(ping, m_managed_config->input_delay_reduction);
+  AdjustPlayerPadBufferSize(delay);
+  INFO_LOG_FMT(NETPLAY, "Managed input delay: ping={} ms, reduction={}, session_delay={}", ping,
+               m_managed_config->input_delay_reduction, delay);
 }
 
 void NetPlayClient::OnHostInputAuthority(sf::Packet& packet)
@@ -986,6 +1108,45 @@ void NetPlayClient::OnStartGame(sf::Packet& packet)
     for (size_t i = 0; i < sizeof(m_net_settings.sram); ++i)
       packet >> m_net_settings.sram[i];
 
+    packet >> m_net_settings.rollback_frame_boundary;
+
+    // Dolphin supplies connection discovery only. Once these endpoints are handed to GekkoNet,
+    // rollback traffic uses GekkoNet's native UDP adapter and never re-enters NetPlay/ENet.
+    u8 rollback_endpoint_count = 0;
+    packet >> rollback_endpoint_count;
+    std::vector<std::string> announced_rollback_endpoints(1);
+    for (u8 i = 0; i < rollback_endpoint_count; ++i)
+    {
+      PlayerId pid = 0;
+      std::string address;
+      u16 rollback_port = 0;
+      packet >> pid >> address >> rollback_port;
+
+      // The host's NetPlay client connects to its own server through loopback, so the server sees
+      // 127.0.0.1 for player 1. Remote clients already have the real host endpoint on m_server.
+      if (pid == 1 && pid != m_pid && m_server)
+      {
+        std::array<char, 64> host_address{};
+        if (enet_address_get_host_ip(&m_server->address, host_address.data(),
+                                     host_address.size()) == 0)
+        {
+          address = host_address.data();
+          rollback_port = m_server->address.port;
+        }
+      }
+
+      if (announced_rollback_endpoints.size() <= pid)
+        announced_rollback_endpoints.resize(static_cast<size_t>(pid) + 1);
+      announced_rollback_endpoints[pid] = fmt::format("{}:{}", address, rollback_port);
+    }
+
+    // Rendezvous routes are selected per recipient. In a full mesh, peers behind one NAT may
+    // require LAN addresses (or loopback on one machine), while the coordinator uses a different
+    // route to those same seats. Preserve this client's verified manifest instead of replacing it
+    // with the coordinator's routes at game start.
+    m_rollback_player_endpoints = m_managed_config ? m_managed_rollback_endpoints :
+                                                     std::move(announced_rollback_endpoints);
+
     m_net_settings.is_hosting = m_local_player->IsHost();
   }
 
@@ -995,15 +1156,136 @@ void NetPlayClient::OnStartGame(sf::Packet& packet)
 void NetPlayClient::OnStopGame(sf::Packet& packet)
 {
   INFO_LOG_FMT(NETPLAY, "Game stopped");
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: received NetPlay StopGame packet");
 
   StopGame();
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlayClient::StopGame returned");
   m_dialog->OnMsgStopGame();
 }
 
 void NetPlayClient::OnPowerButton()
 {
+  NOTICE_LOG_FMT(NETPLAY,
+                 "Shutdown lifecycle: received NetPlay power-button packet; releasing input waits");
   InvokeStop();
+  NOTICE_LOG_FMT(NETPLAY,
+                 "Shutdown lifecycle: NetPlay input waits released; queueing guest STM event on UI");
   m_dialog->OnMsgPowerButton();
+}
+
+void NetPlayClient::OnPresentationPauseBegin(sf::Packet& packet)
+{
+  u32 generation;
+  PlayerId requester;
+  packet >> generation >> requester;
+
+  auto& system = Core::System::GetInstance();
+  const bool can_pause = m_is_running.IsSet() && Core::GetState(system) == Core::State::Running;
+  {
+    std::lock_guard lock(m_presentation_pause_mutex);
+    if (!can_pause || m_presentation_pause_active)
+    {
+      sf::Packet response;
+      response << MessageID::PresentationPauseAck << generation << false;
+      Send(response);
+      WARN_LOG_FMT(NETPLAY,
+                   "Rejected presentation pause {} while local core was not ready (state={}, "
+                   "active={})",
+                   generation, static_cast<int>(Core::GetState(system)),
+                   m_presentation_pause_active);
+      return;
+    }
+    m_presentation_pause_generation = generation;
+    m_presentation_pause_requester = requester;
+    m_presentation_pause_active = true;
+    m_presentation_pause_ready = false;
+    m_presentation_pause_aborted = false;
+    m_paused_by_presentation = true;
+  }
+
+  Core::SetState(system, Core::State::Paused, false, true);
+
+  // The CPU can be inside rollback code which needs the NetPlay receive thread to keep pumping
+  // packets before it can reach the pause.  Waiting for CPUThreadGuard here would block that receive
+  // thread and deadlock the pause handshake.  Verify the pause on a worker and keep receiving.
+  if (m_presentation_pause_thread.joinable())
+    m_presentation_pause_thread.join();
+  m_presentation_pause_thread = std::thread([this, generation] {
+    auto& worker_system = Core::System::GetInstance();
+    {
+      const Core::CPUThreadGuard guard(worker_system);
+    }
+
+    {
+      std::lock_guard lock(m_presentation_pause_mutex);
+      if (!m_presentation_pause_active || generation != m_presentation_pause_generation)
+        return;
+    }
+
+    sf::Packet response;
+    response << MessageID::PresentationPauseAck << generation << true;
+    SendAsync(std::move(response));
+    INFO_LOG_FMT(NETPLAY, "Presentation pause {} acknowledged", generation);
+  });
+}
+
+void NetPlayClient::OnPresentationPauseReady(sf::Packet& packet)
+{
+  u32 generation;
+  packet >> generation;
+
+  {
+    std::lock_guard lock(m_presentation_pause_mutex);
+    if (!m_presentation_pause_active || generation != m_presentation_pause_generation)
+      return;
+    m_presentation_pause_ready = true;
+  }
+  m_presentation_pause_cv.notify_all();
+}
+
+void NetPlayClient::OnPresentationPauseEnd(sf::Packet& packet)
+{
+  u32 generation;
+  packet >> generation;
+
+  bool resume = false;
+  {
+    std::lock_guard lock(m_presentation_pause_mutex);
+    if (!m_presentation_pause_active || generation != m_presentation_pause_generation)
+      return;
+    resume = m_paused_by_presentation;
+    m_presentation_pause_aborted = !m_presentation_pause_ready;
+  }
+
+  auto& system = Core::System::GetInstance();
+  {
+    const Core::CPUThreadGuard guard(system);
+    system.GetCoreTiming().ResetThrottleToNow();
+  }
+  if (resume && m_is_running.IsSet())
+    Core::SetState(system, Core::State::Running, false, true);
+
+  {
+    std::lock_guard lock(m_presentation_pause_mutex);
+    m_presentation_pause_active = false;
+    m_presentation_pause_ready = false;
+    m_presentation_pause_requester = 0;
+    m_paused_by_presentation = false;
+  }
+  m_presentation_pause_cv.notify_all();
+  INFO_LOG_FMT(NETPLAY, "Presentation pause {} ended", generation);
+}
+
+void NetPlayClient::OnPresentationPauseReject(sf::Packet& packet)
+{
+  u32 generation;
+  packet >> generation;
+  {
+    std::lock_guard lock(m_presentation_pause_mutex);
+    m_presentation_pause_request_rejected = true;
+  }
+  m_presentation_pause_cv.notify_all();
+  WARN_LOG_FMT(NETPLAY, "Presentation pause request rejected (active generation {})", generation);
 }
 
 void NetPlayClient::OnPing(sf::Packet& packet)
@@ -1039,6 +1321,11 @@ void NetPlayClient::OnDesyncDetected(sf::Packet& packet)
   u32 frame;
   packet >> pid_to_blame;
   packet >> frame;
+
+  // Legacy timebase comparisons are not meaningful while GekkoNet rollback is resimulating
+  // frames. Consume the server packet without presenting a false desync warning.
+  if (Rollback::IsGekkoSessionActive())
+    return;
 
   std::string player = "??";
   std::lock_guard lkp(m_crit.players);
@@ -1096,10 +1383,23 @@ void NetPlayClient::OnSyncSaveDataNotify(sf::Packet& packet)
   packet >> m_sync_save_data_count;
   m_sync_save_data_success_count = 0;
 
-  INFO_LOG_FMT(NETPLAY, "Initializing wait for {} savegame chunks.", m_sync_save_data_count);
+  // A save sync notification starts a new boot generation. Discard anything left by an aborted
+  // start so only Wii data received for this generation can be passed to BootSessionData.
+  m_wii_sync_fs.reset();
+  m_wii_sync_titles.clear();
+  m_wii_sync_redirect_folder.clear();
+  m_wii_sync_data_ready = false;
+
+  NOTICE_LOG_FMT(NETPLAY, "Save sync: client expects {} logical chunk(s).",
+                 m_sync_save_data_count);
 
   if (m_sync_save_data_count == 0)
+  {
+    // An empty synchronization is still the fresh result for this boot generation. Record it
+    // explicitly so StartGame does not mistake a valid zero-chunk response for stale/missing data.
+    SetWiiSyncData(nullptr, {}, {});
     SyncSaveDataResponse(true);
+  }
   else
     m_dialog->AppendChat(Common::GetStringT("Synchronizing save data..."));
 }
@@ -1233,7 +1533,8 @@ void NetPlayClient::OnSyncSaveDataWii(sf::Packet& packet)
   // Read the saves
   u32 save_count;
   packet >> save_count;
-  INFO_LOG_FMT(NETPLAY, "Received data for {} Wii saves.", save_count);
+  NOTICE_LOG_FMT(NETPLAY, "Save sync: received Wii payload containing {} title save(s).",
+                 save_count);
   for (u32 n = 0; n < save_count; n++)
   {
     u64 title_id = Common::PacketReadU64(packet);
@@ -1584,12 +1885,24 @@ void NetPlayClient::DisplayPlayersPing()
   if (!Config::Get(Config::GFX_SHOW_NETPLAY_PING))
     return;
 
-  OSD::AddTypedMessage(OSD::MessageType::NetPlayPing, fmt::format("Ping: {}", GetPlayersMaxPing()),
+  u32 input_delay = 0;
+  {
+    std::lock_guard lkp(m_crit.players);
+    if (m_local_player)
+      input_delay = m_local_player->buffer;
+  }
+
+  OSD::AddTypedMessage(OSD::MessageType::NetPlayPing,
+                       fmt::format("Ping: {} | Delay = {}", GetPlayersMaxPing(), input_delay),
                        OSD::Duration::SHORT, OSD::Color::CYAN);
 }
 
-u32 NetPlayClient::GetPlayersMaxPing() const
+u32 NetPlayClient::GetPlayersMaxPing()
 {
+  std::lock_guard lkp(m_crit.players);
+  if (m_players.empty())
+    return 0;
+
   return std::ranges::max_element(m_players, {}, [](const auto& kv) { return kv.second.ping; })
       ->second.ping;
 }
@@ -1645,7 +1958,8 @@ void NetPlayClient::ThreadFunc()
     if (qos_session.Successful())
     {
       m_dialog->AppendChat(
-          Common::GetStringT("Quality of Service (QoS) was successfully enabled.\nBuffer should be set to your ping divided by 16, at a minimum of 3."));
+          Common::GetStringT("Quality of Service (QoS) was successfully enabled.\nBuffer should be "
+                             "set to your ping divided by 16, at a minimum of 3."));
     }
     else
     {
@@ -1662,12 +1976,12 @@ void NetPlayClient::ThreadFunc()
     net = enet_host_service(m_client, &netEvent, 250);
     while (!m_async_queue.Empty())
     {
-      INFO_LOG_FMT(NETPLAY, "Processing async queue event.");
+      DEBUG_LOG_FMT(NETPLAY, "Processing async queue event.");
       {
         auto& e = m_async_queue.Front();
         Send(e.packet, e.channel_id);
       }
-      INFO_LOG_FMT(NETPLAY, "Processing async queue event done.");
+      DEBUG_LOG_FMT(NETPLAY, "Processing async queue event done.");
       m_async_queue.Pop();
     }
     if (net > 0)
@@ -1679,7 +1993,7 @@ void NetPlayClient::ThreadFunc()
         INFO_LOG_FMT(NETPLAY, "enet_host_service: connect event");
         break;
       case ENET_EVENT_TYPE_RECEIVE:
-        INFO_LOG_FMT(NETPLAY, "enet_host_service: receive event");
+        DEBUG_LOG_FMT(NETPLAY, "enet_host_service: receive event");
 
         rpac.append(netEvent.packet->data, netEvent.packet->dataLength);
         OnData(rpac);
@@ -1698,7 +2012,7 @@ void NetPlayClient::ThreadFunc()
       default:
         // not a valid switch case due to not technically being part of the enum
         if (static_cast<int>(netEvent.type) == Common::ENet::SKIPPABLE_EVENT)
-          INFO_LOG_FMT(NETPLAY, "enet_host_service: skippable packet event");
+          DEBUG_LOG_FMT(NETPLAY, "enet_host_service: skippable packet event");
         else
           ERROR_LOG_FMT(NETPLAY, "enet_host_service: unknown event type: {}",
                         static_cast<int>(netEvent.type));
@@ -1707,7 +2021,7 @@ void NetPlayClient::ThreadFunc()
     }
     else if (net == 0)
     {
-      INFO_LOG_FMT(NETPLAY, "enet_host_service: no event occurred");
+      DEBUG_LOG_FMT(NETPLAY, "enet_host_service: no event occurred");
     }
     else
     {
@@ -1795,6 +2109,18 @@ void NetPlayClient::SendStopGamePacket()
 bool NetPlayClient::StartGame(const std::string& path)
 {
   std::lock_guard lkg(m_crit.game);
+
+  if (m_net_settings.savedata_load && !m_wii_sync_data_ready)
+  {
+    ERROR_LOG_FMT(NETPLAY,
+                  "Refusing to start: fresh Wii save synchronization data was not received for "
+                  "this boot");
+    PanicAlertFmtT("Fresh Wii save synchronization data was not received for this boot. The game "
+                   "was not started to prevent a NetPlay desync.");
+    SendStopGamePacket();
+    return false;
+  }
+
   SendStartGamePacket();
 
   if (m_is_running.IsSet())
@@ -1814,6 +2140,8 @@ bool NetPlayClient::StartGame(const std::string& path)
 
   m_first_pad_status_received.fill(false);
 
+  // Dolphin movies remain an interactive NetPlay feature. Managed sessions use the separate
+  // Gekko-frame Netplay Replay format instead.
   if (m_dialog->IsRecording())
   {
     auto& movie = Core::System::GetInstance().GetMovie();
@@ -1856,9 +2184,111 @@ bool NetPlayClient::StartGame(const std::string& path)
                                       if (File::Exists(redirect_path))
                                         File::DeleteDirRecursively(redirect_path);
                                     });
+  m_wii_sync_data_ready = false;
+
+  Rollback::GekkoSessionOptions rollback_options;
+  if (m_managed_config)
+  {
+    // Managed launches are ticket-owned. Persistent Dolphin settings must never leak diagnostics
+    // or benchmark behavior into a Brawlback match.
+    rollback_options = m_managed_config->rollback_options;
+  }
+  else
+  {
+    // Manual NetPlay keeps command-line/current-run diagnostics available to developers.
+    rollback_options.debug_p2_cstick =
+        Config::Get(Config::NETPLAY_ROLLBACK_DEBUG_P2_CSTICK);
+    rollback_options.simulate_remote_p2 =
+        Config::Get(Config::NETPLAY_ROLLBACK_SIMULATE_REMOTE_P2);
+    rollback_options.stress_test = Config::Get(Config::NETPLAY_ROLLBACK_STRESS_TEST);
+    rollback_options.native_stress = Config::Get(Config::NETPLAY_ROLLBACK_NATIVE_STRESS);
+    rollback_options.stress_interval = Config::Get(Config::NETPLAY_ROLLBACK_STRESS_INTERVAL);
+    rollback_options.compare_confirmed_ram =
+        Config::Get(Config::NETPLAY_ROLLBACK_COMPARE_CONFIRMED_RAM);
+    rollback_options.compare_confirmed_video =
+        Config::Get(Config::NETPLAY_ROLLBACK_COMPARE_CONFIRMED_VIDEO);
+    rollback_options.stop_ram_compare_on_mismatch =
+        Config::Get(Config::NETPLAY_ROLLBACK_STOP_RAM_COMPARE_ON_MISMATCH);
+    rollback_options.deep_logging = Config::Get(Config::NETPLAY_ROLLBACK_DEEP_LOGGING);
+    rollback_options.coarse_fifo_timing =
+        Config::Get(Config::NETPLAY_ROLLBACK_COARSE_FIFO_TIMING);
+    rollback_options.late_vi_guard = Config::Get(Config::NETPLAY_ROLLBACK_LATE_VI_GUARD);
+    rollback_options.tracked_bitmap_clear =
+        Config::Get(Config::NETPLAY_ROLLBACK_TRACKED_BITMAP_CLEAR);
+    rollback_options.full_scan_benchmark =
+        Config::Get(Config::NETPLAY_ROLLBACK_FULL_SCAN_BENCHMARK);
+    rollback_options.full_scan_keep_tracking =
+        Config::Get(Config::NETPLAY_ROLLBACK_FULL_SCAN_KEEP_TRACKING);
+  }
+  if (!m_managed_config)
+  {
+    rollback_options.frame_boundary = static_cast<Rollback::FrameBoundary>(
+        std::min<u32>(m_net_settings.rollback_frame_boundary,
+                      static_cast<u32>(Rollback::FrameBoundary::VIPreSIPoll)));
+  }
+  const bool simulate_remote_p2 =
+      m_local_player->IsHost() && m_players.size() == 1 &&
+      !rollback_options.native_stress &&
+      (rollback_options.simulate_remote_p2 ||
+       (!m_managed_config && rollback_options.stress_test));
+  rollback_options.simulate_remote_p2 = simulate_remote_p2;
 
   m_net_settings.local_player_id = m_local_player->pid;
-  boot_session_data->SetNetplaySettings(std::make_unique<NetPlay::NetSettings>(m_net_settings));
+  NetPlay::NetSettings boot_net_settings = m_net_settings;
+  if (m_managed_config)
+  {
+    // Managed rollback has exactly one local controller per client and the matchmaking seat is the
+    // emulated SI port. Do not inherit a stale or user-edited Dolphin lobby mapping: GekkoNet's
+    // player streams are indexed by these seats and are exposed directly through GetRollbackPad().
+    boot_net_settings.pad_map.fill(0);
+    boot_net_settings.wiimote_map.fill(0);
+    // Managed Brawlback sessions use Dolphin's deterministic dual-core CPU/GPU execution model.
+    // This is boot-local and does not alter the user's persistent Dolphin configuration.
+    boot_net_settings.cpu_thread = true;
+    for (int seat = 1; seat <= m_managed_config->player_count; ++seat)
+    {
+      const auto controller = m_managed_config->controller_types[seat - 1];
+      if (controller == Rollback::ControllerType::Wiimote)
+        boot_net_settings.wiimote_map[seat - 1] = static_cast<PlayerId>(seat);
+      else
+        boot_net_settings.pad_map[seat - 1] = static_cast<PlayerId>(seat);
+    }
+  }
+  else
+  {
+    boot_net_settings.wiimote_map.fill(0);
+  }
+  if (simulate_remote_p2)
+  {
+    // The fake actor still needs an emulated controller on SI port 2. Keep this boot-only so the
+    // host's persistent lobby mappings are unchanged when the diagnostic option is disabled.
+    boot_net_settings.pad_map[1] = m_local_player->pid;
+  }
+  boot_session_data->SetNetplaySettings(
+      std::make_unique<NetPlay::NetSettings>(std::move(boot_net_settings)));
+
+  // Start rollback for the complete emulated session. The Brawl-specific hook only supplies the
+  // frame boundary; rollback itself is not gated on menus, scenes, or match state. A solo lobby is
+  // a valid one-actor Gekko session and must not be forced to wait for a nonexistent second actor.
+  const int num_players = simulate_remote_p2 ? 2 : static_cast<int>(m_players.size());
+  const int local_seat = m_managed_config ? m_managed_config->seat : m_local_player->pid;
+  // These are independent GekkoNet controls. The shared lobby value is the prediction/maximum
+  // rollback window, while each client owns its local input delay. There is deliberately no
+  // Dolphin fixed-delay minimum-buffer relationship between them.
+  const int local_delay = static_cast<int>(m_local_player->buffer);
+  const int prediction_window = static_cast<int>(m_minimum_buffer_size);
+  boot_session_data->SetBrawlControllerProfiles(rollback_options.brawl_controller_profiles);
+  std::string rollback_game_name =
+      m_managed_config ? m_managed_config->game_name : m_selected_game.game_id;
+  if (rollback_game_name.empty())
+    rollback_game_name = "Dolphin NetPlay";
+  if (!Rollback::StartGekkoSession(rollback_game_name, m_current_game, num_players, local_seat,
+                                   m_rollback_player_endpoints, local_delay, prediction_window,
+                                   rollback_options))
+  {
+    ERROR_LOG_FMT(NETPLAY, "GekkoNet: failed to start native UDP rollback session");
+    return false;
+  }
 
   m_dialog->BootGame(path, std::move(boot_session_data));
 
@@ -1867,6 +2297,9 @@ bool NetPlayClient::StartGame(const std::string& path)
 
 void NetPlayClient::SyncSaveDataResponse(const bool success)
 {
+  NOTICE_LOG_FMT(NETPLAY, "Save sync: processed logical chunk {}/{} (success={}).",
+                 success ? m_sync_save_data_success_count + 1 : m_sync_save_data_success_count,
+                 m_sync_save_data_count, success);
   m_dialog->AppendChat(success ? Common::GetStringT("Data received!") :
                                  Common::GetStringT("Error processing data."));
 
@@ -2139,6 +2572,23 @@ u64 NetPlayClient::GetInitialRTCValue() const
 // called from ---CPU--- thread
 bool NetPlayClient::WiimoteUpdate(const std::span<WiimoteDataBatchEntry>& entries)
 {
+  if (Rollback::IsGekkoSessionActive())
+  {
+    for (const WiimoteDataBatchEntry& entry : entries)
+    {
+      const bool is_local_wiimote =
+          m_managed_config && entry.wiimote >= 0 &&
+          static_cast<std::size_t>(entry.wiimote) < m_managed_config->controller_types.size() &&
+          entry.wiimote == m_managed_config->seat - 1 &&
+          m_managed_config->controller_types[entry.wiimote] == Rollback::ControllerType::Wiimote;
+      if (is_local_wiimote)
+        Rollback::CaptureLocalWiimoteState(*entry.state);
+      if (const auto state = Rollback::GetRollbackWiimoteState(entry.wiimote))
+        *entry.state = *state;
+    }
+    return true;
+  }
+
   for (const WiimoteDataBatchEntry& entry : entries)
   {
     const int local_wiimote = InGameWiimoteToLocalWiimote(entry.wiimote);
@@ -2319,6 +2769,7 @@ void NetPlayClient::SendPadHostPoll(const PadIndex pad_num)
 
 void NetPlayClient::InvokeStop()
 {
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlayClient::InvokeStop clearing running state");
   m_is_running.Clear();
 
   // stop waiting for input
@@ -2331,11 +2782,19 @@ void NetPlayClient::InvokeStop()
 // called from ---GUI--- thread and ---NETPLAY--- thread (client side)
 bool NetPlayClient::StopGame()
 {
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlayClient::StopGame entered");
   InvokeStop();
 
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlayClient stopping Gekko session");
+  Rollback::StopGekkoSession();
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlayClient stopped Gekko session");
+
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: disabling NetPlay emulation hooks");
   NetPlay_Disable();
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlay emulation hooks disabled");
 
   // stop game
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: requesting Qt ForceStop through NetPlay dialog");
   m_dialog->StopGame();
 
   return true;
@@ -2365,9 +2824,70 @@ void NetPlayClient::RequestStopGame()
 
 void NetPlayClient::SendPowerButtonEvent()
 {
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: sending NetPlay power-button packet");
   sf::Packet packet;
   packet << MessageID::PowerButton;
   SendAsync(std::move(packet));
+}
+
+bool NetPlayClient::RunSynchronizedPresentationChange(const std::function<void()>& change)
+{
+  if (!change || !m_is_connected || !m_is_running.IsSet())
+    return false;
+
+  {
+    std::lock_guard lock(m_presentation_pause_mutex);
+    if (m_presentation_pause_active)
+      return false;
+    m_presentation_pause_request_rejected = false;
+    m_presentation_pause_aborted = false;
+  }
+
+  sf::Packet request;
+  request << MessageID::PresentationPauseRequest;
+  SendAsync(std::move(request));
+
+  std::unique_lock lock(m_presentation_pause_mutex);
+  const bool completed = m_presentation_pause_cv.wait_for(lock, std::chrono::seconds(5), [this] {
+    return m_presentation_pause_request_rejected || m_presentation_pause_aborted ||
+           (m_presentation_pause_active && m_presentation_pause_ready &&
+            m_presentation_pause_requester == m_pid);
+  });
+  const bool ready = completed && !m_presentation_pause_request_rejected &&
+                     !m_presentation_pause_aborted && m_presentation_pause_active &&
+                     m_presentation_pause_ready && m_presentation_pause_requester == m_pid;
+  if (!ready)
+  {
+    if (m_presentation_pause_active && m_presentation_pause_requester == m_pid)
+    {
+      const u32 generation = m_presentation_pause_generation;
+      lock.unlock();
+      sf::Packet abort;
+      abort << MessageID::PresentationPauseEnd << generation;
+      SendAsync(std::move(abort));
+      ERROR_LOG_FMT(NETPLAY, "Aborted presentation pause {} before it became ready", generation);
+    }
+    else
+    {
+      ERROR_LOG_FMT(NETPLAY, "Presentation pause request was rejected or timed out");
+    }
+    return false;
+  }
+
+  const u32 generation = m_presentation_pause_generation;
+  lock.unlock();
+  change();
+
+  sf::Packet complete;
+  complete << MessageID::PresentationPauseEnd << generation;
+  SendAsync(std::move(complete));
+
+  lock.lock();
+  const bool resumed = m_presentation_pause_cv.wait_for(
+      lock, std::chrono::seconds(5), [this] { return !m_presentation_pause_active; });
+  if (!resumed)
+    ERROR_LOG_FMT(NETPLAY, "Timed out waiting for presentation pause {} to end", generation);
+  return resumed;
 }
 
 void NetPlayClient::RequestGolfControl(const PlayerId pid)
@@ -2584,7 +3104,8 @@ void NetPlayClient::ComputeGameDigest(const SyncIdentifier& sync_identifier)
   else if (auto game = m_dialog->FindGameFile(sync_identifier))
     file = game->GetFilePath();
   else if (sync_identifier == GetBrawlFileIdentifier())
-    file = File::GetSysDirectory() + "Wii" + DIR_SEP + "title" + DIR_SEP + "00010000" + DIR_SEP + "52534245" + DIR_SEP + "data" + DIR_SEP + BRAWL_SAVE_FILE;
+    file = File::GetSysDirectory() + "Wii" + DIR_SEP + "title" + DIR_SEP + "00010000" + DIR_SEP +
+           "52534245" + DIR_SEP + "data" + DIR_SEP + BRAWL_SAVE_FILE;
 
   if (file.empty() || !File::Exists(file))
   {
@@ -2635,6 +3156,7 @@ void NetPlayClient::SetWiiSyncData(std::unique_ptr<IOS::HLE::FS::FileSystem> fs,
   m_wii_sync_fs = std::move(fs);
   m_wii_sync_titles = std::move(titles);
   m_wii_sync_redirect_folder = std::move(redirect_folder);
+  m_wii_sync_data_ready = true;
 }
 
 SyncIdentifier NetPlayClient::GetSDCardIdentifier()
@@ -2772,6 +3294,9 @@ void NetPlay_Disable()
 // Actual Core function which is called on every frame
 bool SerialInterface::CSIDevice_GCController::NetPlay_GetInput(int pad_num, GCPadStatus* status)
 {
+  if (Rollback::IsGekkoSessionActive())
+    return false;
+
   std::lock_guard lk(NetPlay::crit_netplay_client);
 
   if (NetPlay::netplay_client)

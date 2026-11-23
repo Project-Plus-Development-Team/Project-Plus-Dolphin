@@ -11,6 +11,7 @@
 #include "Core/Core.h"
 #include "Core/HW/GCPad.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/System.h"
 #include "InputCommon/GCAdapter.h"
 
@@ -34,12 +35,17 @@ GCPadStatus CSIDevice_GCAdapter::GetPadStatus()
 
   // For netplay, the local controllers are polled in GetNetPads(), and
   // the remote controllers receive their status there as well
-  if (!NetPlay::IsNetPlayRunning())
+  if (!NetPlay::IsNetPlayRunning() || Rollback::IsGekkoSessionActive())
   {
     pad_status = GCAdapter::Input(m_device_number);
   }
 
   HandleMoviePadStatus(m_system.GetMovie(), m_device_number, &pad_status);
+
+  if (const auto rb_pad = Rollback::GetRollbackPad(m_device_number))
+    pad_status = *rb_pad;
+
+  Pad::ApplyReplayBootInput(m_device_number, &pad_status);
 
   // Our GCAdapter code sets PAD_GET_ORIGIN when a new device has been connected.
   // Watch for this to calibrate real controllers on connection.
@@ -59,7 +65,8 @@ int CSIDevice_GCAdapter::RunBuffer(u8* buffer, int request_length)
 
     // This returns an error value if there is no controller plugged
     // into this port on the hardware gc adapter, exposing it to the game.
-    if (!GCAdapter::DeviceConnected(m_device_number))
+    if (!GCAdapter::DeviceConnected(m_device_number) &&
+        !Pad::IsReplayBootInputActive(m_device_number) && !Rollback::IsNetplayReplayPlaying())
     {
       const u32 device = Common::swap32(SI_NONE);
       memcpy(buffer, &device, sizeof(device));

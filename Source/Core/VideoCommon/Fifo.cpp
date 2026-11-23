@@ -4,6 +4,7 @@
 #include "VideoCommon/Fifo.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 
 #include "Common/Assert.h"
@@ -20,6 +21,7 @@
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 #include "VideoCommon/AsyncRequests.h"
@@ -35,6 +37,12 @@
 namespace Fifo
 {
 static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+static constexpr int ROLLBACK_GPU_TIME_SLOT_SIZE = 4000;
+
+static int GetGpuTimeSlotSize()
+{
+  return Rollback::UseCoarseFifoTiming() ? ROLLBACK_GPU_TIME_SLOT_SIZE : GPU_TIME_SLOT_SIZE;
+}
 
 FifoManager::FifoManager(Core::System& system) : m_system{system}
 {
@@ -290,6 +298,9 @@ void FifoManager::RunGpuLoop()
         // Run events from the CPU thread.
         AsyncRequests::GetInstance()->PullEvents();
 
+        if (m_rollback_snapshot_execution_suspended.load(std::memory_order_acquire))
+          return;
+
         // Do nothing while paused
         if (!m_emu_running_state.IsSet())
           return;
@@ -426,17 +437,35 @@ void FifoManager::RunGpu()
     if (m_syncing_suspended)
     {
       m_syncing_suspended = false;
-      m_system.GetCoreTiming().ScheduleEvent(GPU_TIME_SLOT_SIZE, m_event_sync_gpu,
-                                             GPU_TIME_SLOT_SIZE);
+      const int time_slot = GetGpuTimeSlotSize();
+      m_system.GetCoreTiming().ScheduleEvent(time_slot, m_event_sync_gpu, time_slot);
     }
   }
 }
 
+void FifoManager::WakeGpuForBlockingRequest()
+{
+  if (m_system.IsDualCoreMode())
+    m_gpu_mainloop.Wakeup();
+}
+
+void FifoManager::SetRollbackSnapshotExecutionSuspended(bool suspended)
+{
+  m_rollback_snapshot_execution_suspended.store(suspended, std::memory_order_release);
+  if (!suspended)
+    m_gpu_mainloop.Wakeup();
+}
+
 int FifoManager::RunGpuOnCpu(int ticks)
 {
+  const bool profile_resim =
+      Rollback::IsResimulating() && Rollback::IsDetailedResimProfilingEnabled();
+  const auto profile_start = profile_resim ? std::chrono::steady_clock::now() :
+                                             std::chrono::steady_clock::time_point{};
   auto& command_processor = m_system.GetCommandProcessor();
   auto& fifo = command_processor.GetFifo();
   bool reset_simd_state = false;
+  bool deterministic_work_produced = false;
   int available_ticks = int(ticks * m_config_sync_gpu_overclock) + m_sync_ticks.load();
   while (fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
          fifo.CPReadWriteDistance.load(std::memory_order_relaxed) && !AtBreakpoint(m_system) &&
@@ -445,7 +474,7 @@ int FifoManager::RunGpuOnCpu(int ticks)
     if (m_use_deterministic_gpu_thread)
     {
       ReadDataFromFifoOnCPU(fifo.CPReadPointer.load(std::memory_order_relaxed));
-      m_gpu_mainloop.Wakeup();
+      deterministic_work_produced = true;
     }
     else
     {
@@ -476,6 +505,9 @@ int FifoManager::RunGpuOnCpu(int ticks)
     fifo.CPReadWriteDistance.fetch_sub(GPFifo::GATHER_PIPE_SIZE, std::memory_order_relaxed);
   }
 
+  if (deterministic_work_produced)
+    m_gpu_mainloop.Wakeup();
+
   command_processor.SetCPStatusFromGPU();
 
   if (reset_simd_state)
@@ -487,11 +519,18 @@ int FifoManager::RunGpuOnCpu(int ticks)
   m_sync_ticks.store(std::min(available_ticks, 0));
 
   // If the GPU is idle, drop the handler.
-  if (available_ticks >= 0)
-    return -1;
+  const int next = available_ticks >= 0 ? -1 : -available_ticks + GetGpuTimeSlotSize();
 
-  // Always wait at least for GPU_TIME_SLOT_SIZE cycles.
-  return -available_ticks + GPU_TIME_SLOT_SIZE;
+  if (profile_resim)
+  {
+    const auto elapsed = std::chrono::steady_clock::now() - profile_start;
+    Rollback::RecordResimEvent(
+        Rollback::ResimEventCategory::Fifo,
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+  }
+
+  // A busy FIFO always waits at least for GPU_TIME_SLOT_SIZE cycles.
+  return next;
 }
 
 void FifoManager::UpdateWantDeterminism(bool want)
@@ -547,13 +586,13 @@ int FifoManager::WaitForGpuThread(int ticks)
 
   // If the GPU is still sleeping, wait for a longer time
   if (now < m_config_sync_gpu_min_distance)
-    return GPU_TIME_SLOT_SIZE + m_config_sync_gpu_min_distance - now;
+    return GetGpuTimeSlotSize() + m_config_sync_gpu_min_distance - now;
 
   // Wait for GPU
   if (now >= m_config_sync_gpu_max_distance)
     m_sync_wakeup_event.Wait();
 
-  return GPU_TIME_SLOT_SIZE;
+  return GetGpuTimeSlotSize();
 }
 
 void FifoManager::SyncGPUCallback(Core::System& system, u64 ticks, s64 cyclesLate)
@@ -581,9 +620,9 @@ void FifoManager::SyncGPUForRegisterAccess()
   SyncGPU(SyncGPUReason::Other);
 
   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
-    RunGpuOnCpu(GPU_TIME_SLOT_SIZE);
+    RunGpuOnCpu(GetGpuTimeSlotSize());
   else if (m_config_sync_gpu)
-    WaitForGpuThread(GPU_TIME_SLOT_SIZE);
+    WaitForGpuThread(GetGpuTimeSlotSize());
 }
 
 // Initialize GPU - CPU thread syncing, this gives us a deterministic way to start the GPU thread.

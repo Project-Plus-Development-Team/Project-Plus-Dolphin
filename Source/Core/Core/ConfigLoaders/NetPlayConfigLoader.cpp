@@ -58,7 +58,7 @@ public:
     layer->Set(Config::MAIN_MEM1_SIZE, m_settings.mem1_size);
     layer->Set(Config::MAIN_MEM2_SIZE, m_settings.mem2_size);
     layer->Set(Config::MAIN_FALLBACK_REGION, m_settings.fallback_region);
-    layer->Set(Config::MAIN_ALLOW_SD_WRITES, m_settings.allow_sd_writes);
+    layer->Set(Config::MAIN_ALLOW_SD_WRITES, false);
     layer->Set(Config::MAIN_DSP_JIT, m_settings.dsp_enable_jit);
 
     for (size_t i = 0; i < Config::SYSCONF_SETTINGS.size(); ++i)
@@ -208,9 +208,10 @@ public:
 #endif
 
     // Check To Override Client's Cheat Codes
-    if (m_settings.sync_codes && !m_settings.is_hosting)
+    if (m_settings.sync_codes)
     {
-      // Raise flag to use host's codes
+      // Every peer, including the host, must boot from the exact synchronized code payload.
+      // Reloading the host's normal GameINI here can otherwise replace managed session codes.
       layer->Set(Config::SESSION_CODE_SYNC_OVERRIDE, true);
     }
   }

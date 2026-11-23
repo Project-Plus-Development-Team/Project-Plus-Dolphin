@@ -29,6 +29,7 @@
 #include "Core/HW/SI/SI.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Movie.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/System.h"
 
 #include "DiscIO/Enums.h"
@@ -777,6 +778,26 @@ u32 VideoInterfaceManager::GetTicksPerField() const
   return GetTicksPerEvenField();
 }
 
+bool VideoInterfaceManager::IsNextHalfLineNewField() const
+{
+  return m_half_line_count == 0 || m_half_line_count == GetHalfLinesPerOddField();
+}
+
+bool VideoInterfaceManager::IsNextHalfLineFirstSIPollOfField() const
+{
+  if (m_half_line_count != m_half_line_of_next_si_poll)
+    return false;
+
+  // A game may request multiple SI polls per field. VI re-phases the first one a fixed distance
+  // after each field boundary; only that poll is suitable as a once-per-field rollback boundary.
+  // Deriving this from serialized VI state also keeps rollback loads deterministic without adding
+  // separate host-side cadence state.
+  const u32 field_begin = m_half_line_count < GetHalfLinesPerOddField() ?
+                              0 :
+                              GetHalfLinesPerOddField();
+  return m_half_line_of_next_si_poll == field_begin + NUM_HALF_LINES_FOR_SI_POLL;
+}
+
 void VideoInterfaceManager::LogField(FieldType field, u32 xfb_address) const
 {
   static constexpr std::array<const char*, 2> field_type_names{{"Odd", "Even"}};
@@ -875,6 +896,7 @@ void VideoInterfaceManager::BeginField(FieldType field, u64 ticks)
   // going to change the VI registers while a frame is scanning out.
   if (Config::Get(Config::GFX_HACK_EARLY_XFB_OUTPUT))
     OutputField(field, ticks);
+  Rollback::SignalVIBoundary(Rollback::FrameBoundary::VIBeginField);
 }
 
 void VideoInterfaceManager::EndField(FieldType field, u64 ticks)
@@ -892,12 +914,13 @@ void VideoInterfaceManager::EndField(FieldType field, u64 ticks)
   // That setting intends to minimize input latency and throttling would be counterproductive.
   // The Rush Frame Presentation setting is handled by Throttle itself.
   const bool is_vblank_data_wanted = !g_ActiveConfig.bImmediateXFB;
-  if (is_vblank_data_wanted)
+  if (is_vblank_data_wanted && !Rollback::IsGekkoSessionActive())
     m_system.GetCoreTiming().Throttle(ticks);
 
   m_system.GetPerfMetrics().CountVBlank();
   m_system.GetVideoEvents().vi_end_field_event.Trigger();
   Core::OnFrameEnd(m_system);
+  Rollback::SignalVIBoundary(Rollback::FrameBoundary::VIEndField);
 }
 
 // Purpose: Send VI interrupt when triggered
@@ -910,6 +933,10 @@ void VideoInterfaceManager::Update(u64 ticks)
 
   const bool is_at_field_boundary =
       m_half_line_count == odd_field_begin || m_half_line_count == even_field_begin;
+  const bool is_at_begin_field = m_half_line_count == m_odd_field_first_hl ||
+                                 m_half_line_count == m_even_field_first_hl;
+  const bool gekko_uses_begin_field =
+      Rollback::IsGekkoFrameBoundary(Rollback::FrameBoundary::VIBeginField);
 
   // Movie's frame counter should be updated before actually rendering the frame,
   // in case frame counter display is enabled
@@ -950,7 +977,8 @@ void VideoInterfaceManager::Update(u64 ticks)
   if (m_half_line_count == m_half_line_of_next_si_poll)
   {
     // Throttle before SI poll so user input is taken just before needed. (lower input latency)
-    core_timing.Throttle(ticks);
+    if (!Rollback::IsGekkoSessionActive())
+      core_timing.Throttle(ticks);
 
     Core::UpdateInputGate(!Config::Get(Config::MAIN_INPUT_BACKGROUND_INPUT),
                           Config::Get(Config::MAIN_LOCK_CURSOR));
@@ -959,13 +987,27 @@ void VideoInterfaceManager::Update(u64 ticks)
     m_half_line_of_next_si_poll += 2 * si.GetPollXLines();
   }
 
+  // At the Begin Field rollback boundary, Gekko selects the frame's input after this VI callback
+  // returns. Re-phase Dolphin's serialized SI poll to consume that input after the boundary rather
+  // than performing a second, untracked controller relatch from the rollback dispatcher.
+  if (gekko_uses_begin_field && is_at_begin_field)
+    m_half_line_of_next_si_poll = m_half_line_count + NUM_HALF_LINES_FOR_SI_POLL;
+
   // If this half-line is at the actual boundary of either field, schedule an SI poll to happen
   // some number of half-lines in the future
 
   if (is_at_field_boundary)
   {
-    // first results start at vsync
-    m_half_line_of_next_si_poll = m_half_line_count + NUM_HALF_LINES_FOR_SI_POLL;
+    if (gekko_uses_begin_field)
+    {
+      // Disable the usual VSync-relative poll until Begin Field establishes the new phase.
+      m_half_line_of_next_si_poll = GetHalfLinesPerEvenField() + GetHalfLinesPerOddField();
+    }
+    else
+    {
+      // first results start at vsync
+      m_half_line_of_next_si_poll = m_half_line_count + NUM_HALF_LINES_FOR_SI_POLL;
+    }
   }
 
   // Move to the next half-line and potentially roll-over the count to zero. If we've reached
@@ -976,6 +1018,13 @@ void VideoInterfaceManager::Update(u64 ticks)
   {
     m_half_line_count = 0;
   }
+
+  Rollback::UpdatePreciseVITailArm(
+      m_half_line_count == m_odd_field_first_hl ||
+          m_half_line_count == m_even_field_first_hl,
+      m_half_line_count == m_odd_field_last_hl || m_half_line_count == m_even_field_last_hl,
+      m_half_line_count == odd_field_begin || m_half_line_count == even_field_begin,
+      IsNextHalfLineFirstSIPollOfField());
 
   if (!(m_half_line_count & 1))
   {

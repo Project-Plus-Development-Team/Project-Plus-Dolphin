@@ -132,9 +132,33 @@ void NetPlayDialog::CreateMainLayout()
   m_game_button = new QPushButton;
   m_start_button = new QPushButton(tr("Start"));
   m_minimum_buffer_size_box = new QSpinBox;
-  m_minimum_buffer_label = new QLabel(tr("Minimum Buffer:"));
+  m_minimum_buffer_size_box->setRange(1, 10);
+  m_minimum_buffer_size_box->setToolTip(
+      tr("GekkoNet prediction window and maximum rollback depth, in frames. Shared by the host."));
+  m_minimum_buffer_label = new QLabel(tr("Rollback Frames:"));
   m_player_buffer_size_box = new QSpinBox;
-  m_player_buffer_label = new QLabel(tr("Player Buffer:"));
+  m_player_buffer_size_box->setRange(0, 60);
+  m_player_buffer_size_box->setToolTip(
+      tr("GekkoNet local input delay for this player, in frames."));
+  m_player_buffer_label = new QLabel(tr("Input Delay:"));
+  m_auto_delay_button = new QPushButton(tr("Auto"));
+  m_auto_delay_button->setAutoDefault(false);
+  m_auto_delay_button->setToolTip(
+      tr("Use max(1, round(ping / 33.33333 ms) - 2). The host "
+         "also sets Rollback Frames to 5."));
+  m_frame_boundary_label = new QLabel(tr("Frame Boundary:"));
+  m_frame_boundary_combo = new QComboBox;
+  m_frame_boundary_combo->addItem(tr("Brawl Hook (0x80017504)"), 0);
+  m_frame_boundary_combo->addItem(tr("VI Begin Field"), 1);
+  m_frame_boundary_combo->addItem(tr("VI End Field"), 2);
+  m_frame_boundary_combo->addItem(tr("VI New Field"), 3);
+  m_frame_boundary_combo->addItem(tr("VI Pre-New Field"), 4);
+  m_frame_boundary_combo->addItem(tr("VI Pre-SI Poll"), 5);
+  m_frame_boundary_combo->setToolTip(
+      tr("Select the emulated frame boundary used by GekkoNet. The host shares this selection "
+         "with every client when the session starts. Pre-SI Poll is the default."));
+  m_frame_boundary_label->setVisible(false);
+  m_frame_boundary_combo->setVisible(false);
   m_quit_button = new QPushButton(tr("Quit"));
   m_brawlmusic_off = new QCheckBox(tr("Client Side Music Off"));
   m_spectator_mode = new QCheckBox(tr("Spectator"));
@@ -233,7 +257,7 @@ void NetPlayDialog::CreateMainLayout()
     Settings::Instance().GetNetPlayServer()->ComputeGameDigest(
         NetPlay::NetPlayClient::GetBrawlFileIdentifier());
   });
-  
+
   m_other_menu = m_menu_bar->addMenu(tr("Other"));
   m_record_input_action = m_other_menu->addAction(tr("Record Inputs"));
   m_record_input_action->setCheckable(true);
@@ -263,10 +287,13 @@ void NetPlayDialog::CreateMainLayout()
   options_widget->addWidget(m_minimum_buffer_size_box, 0, 2, Qt::AlignVCenter);
   options_widget->addWidget(m_player_buffer_label, 0, 3, Qt::AlignVCenter);
   options_widget->addWidget(m_player_buffer_size_box, 0, 4, Qt::AlignVCenter);
-  options_widget->addWidget(m_brawlmusic_off, 0, 5, Qt::AlignVCenter);
-  options_widget->addWidget(m_spectator_mode, 0, 6, Qt::AlignVCenter);
-  options_widget->addWidget(m_quit_button, 0, 8, Qt::AlignVCenter | Qt::AlignRight);
-  options_widget->setColumnStretch(7, 1000);
+  options_widget->addWidget(m_auto_delay_button, 0, 5, Qt::AlignVCenter);
+  options_widget->addWidget(m_frame_boundary_label, 0, 6, Qt::AlignVCenter);
+  options_widget->addWidget(m_frame_boundary_combo, 0, 7, Qt::AlignVCenter);
+  options_widget->addWidget(m_brawlmusic_off, 0, 8, Qt::AlignVCenter);
+  options_widget->addWidget(m_spectator_mode, 0, 9, Qt::AlignVCenter);
+  options_widget->addWidget(m_quit_button, 0, 11, Qt::AlignVCenter | Qt::AlignRight);
+  options_widget->setColumnStretch(10, 1000);
 
   m_main_layout->addLayout(options_widget, 2, 0, 1, -1, Qt::AlignRight);
   m_main_layout->setRowStretch(1, 1000);
@@ -306,7 +333,7 @@ void NetPlayDialog::CreatePlayersLayout()
   m_players_list = new QTableWidget;
   m_kick_button = new QPushButton(tr("Kick Player"));
   m_assign_ports_button = new QPushButton(tr("Assign Controller Ports"));
-  
+
   copyCode = false;
 
   m_players_list->setTabKeyNavigation(false);
@@ -371,7 +398,7 @@ void NetPlayDialog::ConnectWidgets()
 
     const auto client = Settings::Instance().GetNetPlayClient();
     const auto server = Settings::Instance().GetNetPlayServer();
-    if (server && !m_host_input_authority)
+    if (server)
       server->AdjustMinimumPadBufferSize(value);
     else
       client->AdjustMinimumPadBufferSize(value);
@@ -380,8 +407,24 @@ void NetPlayDialog::ConnectWidgets()
   connect(m_player_buffer_size_box, &QSpinBox::valueChanged, [this](int value) {
     if (value == m_player_buffer_size)
       return;
-    auto client = Settings::Instance().GetNetPlayClient();
+    const auto client = Settings::Instance().GetNetPlayClient();
+    if (client)
       client->AdjustPlayerPadBufferSize(value);
+  });
+  connect(m_auto_delay_button, &QPushButton::clicked, [this] {
+    const auto client = Settings::Instance().GetNetPlayClient();
+    if (!client)
+      return;
+
+    const int delay =
+        static_cast<int>(NetPlay::GetGekkoInputDelayForPing(client->GetPlayersMaxPing()));
+    m_player_buffer_size_box->setValue(delay);
+
+    if (const auto server = Settings::Instance().GetNetPlayServer())
+    {
+      server->SetGekkoInputDelay(static_cast<unsigned int>(delay));
+      m_minimum_buffer_size_box->setValue(5);
+    }
   });
   const auto hia_function = [this](bool enable) {
     if (m_host_input_authority != enable)
@@ -400,7 +443,7 @@ void NetPlayDialog::ConnectWidgets()
   connect(m_start_button, &QPushButton::clicked, this, &NetPlayDialog::OnStart);
   connect(m_quit_button, &QPushButton::clicked, this, &NetPlayDialog::reject);
 
-  connect(m_spectator_mode, &QCheckBox::toggled, this, &NetPlayDialog::IsSpectatorEnabled); 
+  connect(m_spectator_mode, &QCheckBox::toggled, this, &NetPlayDialog::IsSpectatorEnabled);
 
   connect(m_game_button, &QPushButton::clicked, [this] {
     GameListDialog gld(m_game_list_model, this);
@@ -435,6 +478,8 @@ void NetPlayDialog::ConnectWidgets()
 
   connect(m_minimum_buffer_size_box, &QSpinBox::valueChanged, this, &NetPlayDialog::SaveSettings);
   connect(m_player_buffer_size_box, &QSpinBox::valueChanged, this, &NetPlayDialog::SaveSettings);
+  connect(m_frame_boundary_combo, &QComboBox::currentIndexChanged, this,
+          &NetPlayDialog::SaveSettings);
   connect(m_savedata_none_action, &QAction::toggled, this, &NetPlayDialog::SaveSettings);
   connect(m_savedata_load_only_action, &QAction::toggled, this, &NetPlayDialog::SaveSettings);
   connect(m_savedata_load_and_write_action, &QAction::toggled, this, &NetPlayDialog::SaveSettings);
@@ -545,7 +590,7 @@ void NetPlayDialog::reject()
   }
 }
 
-void NetPlayDialog::show(std::string nickname, bool use_traversal)
+void NetPlayDialog::show(std::string nickname, bool use_traversal, bool visible)
 {
   m_nickname = std::move(nickname);
   m_use_traversal = use_traversal;
@@ -591,8 +636,18 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
 
   SetOptionsEnabled(true);
 
-  QDialog::show();
+  if (visible)
+    QDialog::show();
   UpdateGUI();
+}
+
+bool NetPlayDialog::SetManagedGamePath(const std::string& path)
+{
+  auto game = std::make_shared<UICommon::GameFile>(path);
+  if (!game->IsValid())
+    return false;
+  m_managed_game = std::move(game);
+  return true;
 }
 
 void NetPlayDialog::ResetExternalIP()
@@ -766,12 +821,12 @@ void NetPlayDialog::UpdateGUI()
         m_hostcode_label->setText(
             InetAddressToString(Common::g_TraversalClient->GetExternalAddress()));
       }
-	  
-	  if (copyCode == false)
-	  {
-		QApplication::clipboard()->setText(m_hostcode_label->text());
-		copyCode = true;
-	  }
+
+      if (copyCode == false)
+      {
+        QApplication::clipboard()->setText(m_hostcode_label->text());
+        copyCode = true;
+      }
       m_hostcode_action_button->setEnabled(true);
       m_hostcode_action_button->setText(tr("Copy"));
       m_is_copy_button_retry = false;
@@ -818,9 +873,13 @@ void NetPlayDialog::BootGame(const std::string& filename,
 void NetPlayDialog::StopGame()
 {
   if (m_got_stop_request)
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlayDialog ignored duplicate StopGame request");
     return;
+  }
 
   m_got_stop_request = true;
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: NetPlayDialog emitting forced Stop signal");
   emit Stop();
 }
 
@@ -843,8 +902,7 @@ void NetPlayDialog::DisplayMessage(const QString& msg, const std::string& color,
 
   const QColor c(color.empty() ? QStringLiteral("white") : QString::fromStdString(color));
 
-  if (Config::Get(Config::GFX_SHOW_NETPLAY_MESSAGES) &&
-      Core::IsRunning(Core::System::GetInstance()))
+  if (g_netplay_chat_ui && Core::IsRunning(Core::System::GetInstance()))
   {
     g_netplay_chat_ui->AppendChat(msg.toStdString(),
                                   {static_cast<float>(c.redF()), static_cast<float>(c.greenF()),
@@ -862,7 +920,7 @@ void NetPlayDialog::OnMsgChangeGame(const NetPlay::SyncIdentifier& sync_identifi
                                     const std::string& netplay_name)
 {
   QString qname = QString::fromStdString(netplay_name);
-  QueueOnObject(this, [this, qname, netplay_name, &sync_identifier] {
+  QueueOnObject(this, [this, qname, netplay_name, sync_identifier] {
     m_game_button->setText(qname);
     m_current_game_identifier = sync_identifier;
     m_current_game_name = netplay_name;
@@ -896,6 +954,10 @@ void NetPlayDialog::SetOptionsEnabled(bool enabled)
   {
     m_start_button->setEnabled(enabled);
     m_game_button->setEnabled(enabled);
+    m_minimum_buffer_size_box->setEnabled(enabled);
+    m_minimum_buffer_label->setEnabled(enabled);
+    m_frame_boundary_label->setEnabled(enabled);
+    m_frame_boundary_combo->setEnabled(enabled);
     m_savedata_none_action->setEnabled(enabled);
     m_savedata_load_only_action->setEnabled(enabled);
     m_savedata_load_and_write_action->setEnabled(enabled);
@@ -910,6 +972,9 @@ void NetPlayDialog::SetOptionsEnabled(bool enabled)
     m_spectator_mode->setEnabled(enabled);
   }
 
+  m_player_buffer_size_box->setEnabled(enabled);
+  m_player_buffer_label->setEnabled(enabled);
+  m_auto_delay_button->setEnabled(enabled);
   m_record_input_action->setEnabled(enabled);
 }
 
@@ -917,8 +982,8 @@ void NetPlayDialog::OnMsgStartGame()
 {
   DisplayMessage(tr("Started game"), "green");
 
-  g_netplay_chat_ui =
-      std::make_unique<NetPlayChatUI>([this](const std::string& message) { SendMessage(message); });
+  g_netplay_chat_ui = std::make_unique<NetPlayChatUI>(
+      m_nickname, [this](const std::string& message) { SendMessage(message); });
 
   if (m_host_input_authority && Settings::Instance().GetNetPlayClient()->GetNetSettings().golf_mode)
   {
@@ -926,6 +991,7 @@ void NetPlayDialog::OnMsgStartGame()
   }
 
   QueueOnObject(this, [this] {
+    SetOptionsEnabled(false);
     const auto client = Settings::Instance().GetNetPlayClient();
 
     if (client)
@@ -943,14 +1009,22 @@ void NetPlayDialog::OnMsgStopGame()
 {
   g_netplay_chat_ui.reset();
   g_netplay_golf_ui.reset();
-  QueueOnObject(this, [this] { UpdateDiscordPresence(); });
+  QueueOnObject(this, [this] {
+    SetOptionsEnabled(true);
+    UpdateDiscordPresence();
+  });
 }
 
 void NetPlayDialog::OnMsgPowerButton()
 {
   if (!Core::IsRunning(Core::System::GetInstance()))
+  {
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Shutdown lifecycle: NetPlay power-button UI request ignored; core not running");
     return;
-  QueueOnObject(this, [] { UICommon::TriggerSTMPowerEvent(); });
+  }
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: forwarding NetPlay power event to main window");
+  emit PowerButtonReceived();
 }
 
 void NetPlayDialog::OnPlayerConnect(const std::string& player)
@@ -969,10 +1043,6 @@ void NetPlayDialog::OnMinimumPadBufferChanged(u32 buffer)
     const QSignalBlocker blocker(m_minimum_buffer_size_box);
     m_minimum_buffer_size_box->setValue(buffer);
   });
-  DisplayMessage(m_host_input_authority ? tr("Max buffer size changed to %1").arg(buffer) :
-                                          tr("Minimum buffer size changed to %1").arg(buffer),
-                 "darkcyan");
-
   m_minimum_buffer_size = static_cast<int>(buffer);
 }
 
@@ -982,10 +1052,6 @@ void NetPlayDialog::OnPlayerPadBufferChanged(u32 buffer)
     const QSignalBlocker blocker(m_player_buffer_size_box);
     m_player_buffer_size_box->setValue(buffer);
   });
-  DisplayMessage(m_host_input_authority ? tr("Max buffer size changed to %1").arg(buffer) :
-                                          tr("Player buffer size changed to %1").arg(buffer),
-                 "darkcyan");
-
   m_player_buffer_size = static_cast<int>(buffer);
 }
 
@@ -995,31 +1061,14 @@ void NetPlayDialog::OnHostInputAuthorityChanged(bool enabled)
   DisplayMessage(enabled ? tr("Host input authority enabled") : tr("Host input authority disabled"),
                  "");
 
-  QueueOnObject(this, [this, enabled] {
+  QueueOnObject(this, [this] {
     const bool is_hosting = IsHosting();
-    const bool enable_buffer = is_hosting != enabled;
-
-    if (is_hosting)
-    {
-      m_minimum_buffer_size_box->setEnabled(enable_buffer);
-      m_minimum_buffer_label->setEnabled(enable_buffer);
-      m_minimum_buffer_size_box->setHidden(false);
-      m_minimum_buffer_label->setHidden(false);
-    }
-    else
-    {
-      m_minimum_buffer_size_box->setEnabled(true);
-      m_minimum_buffer_label->setEnabled(true);
-      m_minimum_buffer_size_box->setHidden(!enable_buffer);
-      m_minimum_buffer_label->setHidden(!enable_buffer);
-    }
-
-    m_minimum_buffer_label->setText(enabled ? tr("Max Buffer:") : tr("Minimum Buffer:"));
-    if (enabled)
-    {
-      const QSignalBlocker blocker(m_minimum_buffer_size_box);
-      m_minimum_buffer_size_box->setValue(Config::Get(Config::NETPLAY_CLIENT_BUFFER_SIZE));
-    }
+    const bool game_stopped = m_start_button->isEnabled();
+    m_minimum_buffer_size_box->setEnabled(is_hosting && game_stopped);
+    m_minimum_buffer_label->setEnabled(is_hosting && game_stopped);
+    m_minimum_buffer_size_box->setHidden(!is_hosting);
+    m_minimum_buffer_label->setHidden(!is_hosting);
+    m_minimum_buffer_label->setText(tr("Rollback Frames:"));
   });
 }
 
@@ -1032,12 +1081,20 @@ void NetPlayDialog::OnDesync(u32 frame, const std::string& player)
 
 void NetPlayDialog::OnConnectionLost()
 {
+  if (!isVisible())
+  {
+    emit ConnectionFailed(tr("Lost connection to the other players"));
+    return;
+  }
   DisplayMessage(tr("Lost connection to NetPlay server..."), "red");
 }
 
 void NetPlayDialog::OnConnectionError(const std::string& message)
 {
+  emit ConnectionFailed(tr(message.c_str()));
   QueueOnObject(this, [this, message] {
+    if (!isVisible())
+      return;
     ModalMessageBox::critical(this, tr("Error"),
                               tr("Failed to connect to server: %1").arg(tr(message.c_str())));
   });
@@ -1089,8 +1146,9 @@ void NetPlayDialog::OnGolferChanged(const bool is_golfer, const std::string& gol
   if (m_host_input_authority)
   {
     QueueOnObject(this, [this, is_golfer] {
-      m_minimum_buffer_size_box->setEnabled(!is_golfer);
-      m_minimum_buffer_label->setEnabled(!is_golfer);
+      const bool game_stopped = m_start_button->isEnabled();
+      m_minimum_buffer_size_box->setEnabled(!is_golfer && game_stopped);
+      m_minimum_buffer_label->setEnabled(!is_golfer && game_stopped);
     });
   }
 
@@ -1120,6 +1178,13 @@ NetPlayDialog::FindGameFile(const NetPlay::SyncIdentifier& sync_identifier,
     found = &temp;
 
   *found = NetPlay::SyncIdentifierComparison::DifferentGame;
+
+  if (m_managed_game)
+  {
+    *found = m_managed_game->CompareSyncIdentifier(sync_identifier);
+    if (*found == NetPlay::SyncIdentifierComparison::SameGame)
+      return m_managed_game;
+  }
 
   const std::optional<std::shared_ptr<const UICommon::GameFile>> game_file =
       RunOnObject(this, [this, &sync_identifier, found] {
@@ -1184,8 +1249,9 @@ std::string NetPlayDialog::FindGBARomPath(const std::array<u8, 20>& hash, std::s
 
 void NetPlayDialog::LoadSettings()
 {
-  const int minimum_buffer_size = Config::Get(Config::NETPLAY_MINIMUM_BUFFER_SIZE);
-  const int player_buffer_size = Config::Get(Config::NETPLAY_PLAYER_BUFFER_SIZE);
+  const int minimum_buffer_size = Config::Get(Config::NETPLAY_ROLLBACK_FRAMES);
+  const int player_buffer_size = Config::Get(Config::NETPLAY_ROLLBACK_INPUT_DELAY);
+  const u32 rollback_frame_boundary = Config::Get(Config::NETPLAY_ROLLBACK_FRAME_BOUNDARY);
   const bool savedata_load = Config::Get(Config::NETPLAY_SAVEDATA_LOAD);
   const bool savedata_write = Config::Get(Config::NETPLAY_SAVEDATA_WRITE);
   const bool sync_all_wii_saves = Config::Get(Config::NETPLAY_SAVEDATA_SYNC_ALL_WII);
@@ -1199,6 +1265,11 @@ void NetPlayDialog::LoadSettings()
 
   m_minimum_buffer_size_box->setValue(minimum_buffer_size);
   m_player_buffer_size_box->setValue(player_buffer_size);
+  const int frame_boundary_index =
+      m_frame_boundary_combo->findData(static_cast<int>(rollback_frame_boundary));
+  const int default_frame_boundary_index = m_frame_boundary_combo->findData(5);
+  m_frame_boundary_combo->setCurrentIndex(frame_boundary_index >= 0 ? frame_boundary_index :
+                                                                      default_frame_boundary_index);
 
   if (!savedata_load)
     m_savedata_none_action->setChecked(true);
@@ -1242,11 +1313,8 @@ void NetPlayDialog::SaveSettings()
 {
   Config::ConfigChangeCallbackGuard config_guard;
 
-  if (m_host_input_authority)
-    Config::SetBase(Config::NETPLAY_CLIENT_BUFFER_SIZE, m_minimum_buffer_size_box->value());
-  else
-    (m_minimum_buffer_size_box->value());
-
+  Config::SetBase(Config::NETPLAY_ROLLBACK_FRAMES, m_minimum_buffer_size_box->value());
+  Config::SetBase(Config::NETPLAY_ROLLBACK_INPUT_DELAY, m_player_buffer_size_box->value());
   const bool write_savedata = m_savedata_load_and_write_action->isChecked();
   const bool load_savedata = write_savedata || m_savedata_load_only_action->isChecked();
   Config::SetBase(Config::NETPLAY_SAVEDATA_LOAD, load_savedata);
@@ -1261,7 +1329,6 @@ void NetPlayDialog::SaveSettings()
   Config::SetBase(Config::NETPLAY_HIDE_REMOTE_GBAS, m_hide_remote_gbas_action->isChecked());
   Config::SetBase(Config::NETPLAY_BRAWL_MUSIC_OFF, m_brawlmusic_off->isChecked());
   Config::SetBase(Config::NETPLAY_SPECTATOR_MODE, m_spectator_mode->isChecked());
-
   std::string network_mode;
   if (m_fixed_delay_action->isChecked())
   {

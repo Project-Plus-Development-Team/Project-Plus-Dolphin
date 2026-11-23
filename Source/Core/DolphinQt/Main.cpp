@@ -1,9 +1,10 @@
 // Copyright 2015 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#ifdef _WIN32
 #include <cstdio>
 #include <string>
+#include <string_view>
+#ifdef _WIN32
 #include <vector>
 
 #include <windows.h>
@@ -13,23 +14,36 @@
 #include <cstdlib>
 #endif
 
+#include <algorithm>
+#include <atomic>
+#include <list>
+
 #include <OptionParser.h>
+#include <picojson.h>
 #include <QAbstractEventDispatcher>
 #include <QApplication>
+#include <QBuffer>
+#include <QImage>
 #include <QObject>
 #include <QPushButton>
 #include <QWidget>
 
 #include "Common/Config/Config.h"
+#include "Common/FileUtil.h"
+#include "Common/JsonUtil.h"
 #include "Common/MsgHandler.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 
 #include "Core/Boot/Boot.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Config/UISettings.h"
 #include "Core/Core.h"
+#include "Core/ManagedLaunch/ManagedLaunchSchema.h"
 #include "Core/DolphinAnalytics.h"
 #include "Core/System.h"
+
+#include "DiscIO/Enums.h"
 
 #include "DolphinQt/Host.h"
 #include "DolphinQt/MainWindow.h"
@@ -41,12 +55,84 @@
 #endif
 #include "DolphinQt/Resources.h"
 #include "DolphinQt/Settings.h"
-#include "DolphinQt/Settings/PathPane.h"
 #include "DolphinQt/Translation.h"
-#include "DolphinQt/Updater.h"
 
 #include "UICommon/CommandLineParse.h"
+#include "UICommon/GameFile.h"
+#include "UICommon/GameFileCache.h"
 #include "UICommon/UICommon.h"
+
+static std::string EncodeBannerDataUrl(const UICommon::GameBanner& banner)
+{
+  if (banner.empty() || banner.width == 0 || banner.height == 0)
+    return {};
+
+  const auto* pixels = reinterpret_cast<const uchar*>(banner.buffer.data());
+  const QImage source(pixels, banner.width, banner.height, QImage::Format_RGBX8888);
+  const QImage image = source.rgbSwapped();
+  QByteArray png;
+  QBuffer output(&png);
+  if (!output.open(QIODevice::WriteOnly) || !image.save(&output, "PNG"))
+    return {};
+
+  return "data:image/png;base64," + png.toBase64().toStdString();
+}
+
+static bool ExportBrawlbackGameList(const std::string& output_path,
+                                    const std::list<std::string>& additional_directories,
+                                    const std::list<std::string>& additional_files)
+{
+  std::vector<std::string> directories = Config::GetIsoPaths();
+  for (const std::string& directory : additional_directories)
+  {
+    if (!directory.empty() &&
+        std::ranges::find(directories, directory) == directories.end())
+    {
+      directories.emplace_back(directory);
+    }
+  }
+  std::vector<std::string_view> directory_views;
+  directory_views.reserve(directories.size());
+  for (const std::string& directory : directories)
+    directory_views.emplace_back(directory);
+
+  const std::vector<std::string> paths = UICommon::FindAllGamePaths(
+      directory_views, Config::Get(Config::MAIN_RECURSIVE_ISO_PATHS));
+  UICommon::GameFileCache cache;
+  cache.Load();
+  const std::atomic_bool processing_halted = false;
+  cache.Update(paths, {}, {}, processing_halted);
+  bool cache_changed = false;
+  for (const std::string& file : additional_files)
+  {
+    if (!file.empty())
+      cache.AddOrGet(file, &cache_changed);
+  }
+  cache.UpdateAdditionalMetadata({}, processing_halted);
+  cache.Save();
+
+  picojson::array games;
+  cache.ForEach([&games](const std::shared_ptr<const UICommon::GameFile>& game) {
+    if (!game->IsValid() || game->GetGameID().empty())
+      return;
+
+    picojson::object value;
+    value["name"] = picojson::value(
+        game->GetName(UICommon::GameFile::Variant::LongAndPossiblyCustom));
+    value["path"] = picojson::value(game->GetFilePath());
+    value["gameId"] = picojson::value(game->GetGameID());
+    value["revision"] = picojson::value(static_cast<double>(game->GetRevision()));
+    value["discNumber"] = picojson::value(static_cast<double>(game->GetDiscNumber()));
+    value["platform"] = picojson::value(static_cast<double>(game->GetPlatform()));
+    value["region"] = picojson::value(static_cast<double>(game->GetRegion()));
+    value["country"] = picojson::value(static_cast<double>(game->GetCountry()));
+    value["regionName"] = picojson::value(DiscIO::GetName(game->GetRegion(), false));
+    value["bannerDataUrl"] = picojson::value(EncodeBannerDataUrl(game->GetBannerImage()));
+    games.emplace_back(std::move(value));
+  });
+
+  return File::WriteStringToFile(output_path, picojson::value(games).serialize(true));
+}
 
 static bool QtMsgAlertHandler(const char* caption, const char* text, bool yes_no,
                               Common::MsgType style)
@@ -175,6 +261,30 @@ int main(int argc, char* argv[])
   setenv("QT_QPA_PLATFORM", "xcb", replace_qt_platform);
 #endif
 
+  // This path intentionally runs before QApplication construction so contract validation works on
+  // headless build and CI hosts without a display server or Qt platform plugin.
+  for (int index = 1; index + 1 < argc; ++index)
+  {
+    if (std::string_view{argv[index]} != "--validate-brawlback-ticket")
+      continue;
+
+    picojson::value ticket;
+    std::string error;
+    if (!JsonFromFile(argv[index + 1], &ticket, &error))
+    {
+      std::fprintf(stderr, "Managed launch ticket is not valid JSON: %s\n", error.c_str());
+      return 1;
+    }
+    const Core::ManagedLaunch::ParseResult parsed = Core::ManagedLaunch::ParseTicket(ticket);
+    if (!parsed)
+    {
+      std::fprintf(stderr, "Managed launch ticket is invalid: %s\n", parsed.error.c_str());
+      return 1;
+    }
+    std::fprintf(stdout, "%s\n", Core::ManagedLaunch::NormalizedSummary(ticket).c_str());
+    return 0;
+  }
+
   QCoreApplication::setOrganizationName(QStringLiteral("Dolphin Emulator"));
   QCoreApplication::setOrganizationDomain(QStringLiteral("dolphin-emu.org"));
   QCoreApplication::setApplicationName(QStringLiteral("dolphin-emu"));
@@ -185,6 +295,28 @@ int main(int argc, char* argv[])
   auto parser = CommandLineParse::CreateParser(CommandLineParse::ParserOptions::IncludeGUIOptions);
   const optparse::Values& options = CommandLineParse::ParseArguments(parser.get(), argc, argv);
   const std::vector<std::string> args = parser->args();
+  const bool managed_session = options.is_set("brawlback_ticket");
+
+  if (options.is_set("validate_brawlback_ticket"))
+  {
+    picojson::value ticket;
+    std::string error;
+    const std::string path =
+        static_cast<const char*>(options.get("validate_brawlback_ticket"));
+    if (!JsonFromFile(path, &ticket, &error))
+    {
+      std::fprintf(stderr, "Managed launch ticket is not valid JSON: %s\n", error.c_str());
+      return 1;
+    }
+    const Core::ManagedLaunch::ParseResult parsed = Core::ManagedLaunch::ParseTicket(ticket);
+    if (!parsed)
+    {
+      std::fprintf(stderr, "Managed launch ticket is invalid: %s\n", parsed.error.c_str());
+      return 1;
+    }
+    std::fprintf(stdout, "%s\n", Core::ManagedLaunch::NormalizedSummary(ticket).c_str());
+    return 0;
+  }
 
 #ifdef _WIN32
   QtUtils::InstallWindowDecorationFilter(&app);
@@ -195,6 +327,22 @@ int main(int argc, char* argv[])
   UICommon::SetUserDirectory(static_cast<const char*>(options.get("user")));
   UICommon::CreateDirectories();
   UICommon::Init();
+
+  if (options.is_set("brawlback_game_list"))
+  {
+    const std::list<std::string> additional_directories =
+        options.is_set_by_user("brawlback_game_path") ? options.all("brawlback_game_path") :
+                                                        std::list<std::string>{};
+    const std::list<std::string> additional_files =
+        options.is_set_by_user("brawlback_game_file") ? options.all("brawlback_game_file") :
+                                                        std::list<std::string>{};
+    const bool exported = ExportBrawlbackGameList(
+        static_cast<const char*>(options.get("brawlback_game_list")), additional_directories,
+        additional_files);
+    UICommon::Shutdown();
+    return exported ? 0 : 1;
+  }
+
   Resources::Init();
   Settings::Instance().SetBatchModeEnabled(options.is_set("batch"));
 
@@ -256,14 +404,15 @@ int main(int argc, char* argv[])
         QObject::tr("A save state cannot be loaded without specifying a game to launch."));
     retval = 1;
   }
-  else if (Settings::Instance().IsBatchModeEnabled() && !game_specified)
+  else if (Settings::Instance().IsBatchModeEnabled() && !game_specified && !managed_session)
   {
     ModalMessageBox::critical(
         nullptr, QObject::tr("Error"),
         QObject::tr("Batch mode cannot be used without specifying a game to launch."));
     retval = 1;
   }
-  else if (!boot && (Settings::Instance().IsBatchModeEnabled() || save_state_path))
+  else if (!boot && (Settings::Instance().IsBatchModeEnabled() || save_state_path) &&
+           !managed_session)
   {
     // A game to launch was specified, but it was invalid.
     // An error has already been shown by code above, so exit without showing another error.
@@ -277,38 +426,11 @@ int main(int argc, char* argv[])
     Settings::Instance().ApplyStyle();
 
     MainWindow win{Core::System::GetInstance(), std::move(boot),
-                   static_cast<const char*>(options.get("movie"))};
+                   static_cast<const char*>(options.get("movie")),
+                   static_cast<const char*>(options.get("brawlback_ticket"))};
 
 #if defined(USE_ANALYTICS) && USE_ANALYTICS
-    if (!Config::Get(Config::MAIN_ANALYTICS_PERMISSION_ASKED))
-      {
-        QMessageBox firstboot_prompt(&win);
-        firstboot_prompt.setIcon(QMessageBox::Information);
-        firstboot_prompt.setWindowTitle(QObject::tr("First Boot Prompt"));
-        firstboot_prompt.setText(
-            QObject::tr("New installation detected; read below for setup tips!"));
-        firstboot_prompt.setInformativeText(QObject::tr(
-            "If you are on modern hardware, we recommend setting Ubershaders "
-            "to either Hybrid or Exclusive mode in Graphics > General for a "
-            "stutter-free experience while playing. \n\n"
-            "Select your Brawl ISO using the button below to allow the mod to load properly. \n"
-            "You can also set this path later in Config > Paths.\n\n"
-            "Thank you for playing!"));
-        QAbstractButton* pButtonYes = firstboot_prompt.addButton(QObject::tr("Select ISO"), QMessageBox::YesRole);
-        firstboot_prompt.addButton(QObject::tr("Skip"), QMessageBox::NoRole);
-
-        firstboot_prompt.exec();
-
-        if (firstboot_prompt.clickedButton() == pButtonYes)
-        {
-          PathPane path_pane;
-          path_pane.BrowseDefaultGame();
-        }
-
-    }
-#endif
-#if defined(USE_ANALYTICS) && USE_ANALYTICS
-      if (!Config::Get(Config::MAIN_ANALYTICS_PERMISSION_ASKED))
+    if (!managed_session && !Config::Get(Config::MAIN_ANALYTICS_PERMISSION_ASKED))
     {
       // To ensure that the analytics prompt appears aligned with the center of the main window,
       // the dialog is only shown after the application is ready, as only then it is guaranteed that
@@ -326,13 +448,6 @@ int main(int argc, char* argv[])
                        });
     }
 #endif
-
-    if (!Settings::Instance().IsBatchModeEnabled())
-    {
-      auto* updater = new Updater(&win, Config::Get(Config::MAIN_AUTOUPDATE_UPDATE_TRACK),
-                                  Config::Get(Config::MAIN_AUTOUPDATE_HASH_OVERRIDE));
-      updater->start();
-    }
 
     retval = app.exec();
   }

@@ -27,6 +27,7 @@
 #include "Core/HW/SystemTimers.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/System.h"
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
@@ -202,6 +203,9 @@ void SerialInterfaceManager::RunSIBuffer(u64 user_data, s64 cycles_late)
 
 void SerialInterfaceManager::DoState(PointerWrap& p)
 {
+  const std::vector<Rollback::ControllerType> replay_controller_types =
+      Rollback::IsNetplayReplayPlaying() ? Rollback::GetNetplayReplayControllerTypes() :
+                                           std::vector<Rollback::ControllerType>{};
   for (int i = 0; i < MAX_SI_CHANNELS; i++)
   {
     p.Do(m_channel[i].in_hi.hex);
@@ -212,6 +216,15 @@ void SerialInterfaceManager::DoState(PointerWrap& p)
     const std::unique_ptr<ISIDevice>& device = m_channel[i].device;
     SIDevices type = device->GetDeviceType();
     p.Do(type);
+
+    // A Netplay Replay restores each recorded controller kind. Do not let the companion
+    // savestate's host-side controller configuration change the recorded roster.
+    if (p.IsReadMode() && i < static_cast<int>(replay_controller_types.size()))
+    {
+      type = replay_controller_types[i] == Rollback::ControllerType::GameCube ?
+                 SIDEVICE_GC_CONTROLLER :
+                 SIDEVICE_NONE;
+    }
 
     if (type != device->GetDeviceType())
     {
@@ -552,6 +565,28 @@ void SerialInterfaceManager::UpdateDevices()
   // Polling finished
   NetPlay::SetSIPollBatching(false);
 }
+
+void SerialInterfaceManager::RelatchInputs()
+{
+  for (u32 i = 0; i != MAX_SI_CHANNELS; ++i)
+  {
+    u32 hi = 0, lo = 0;
+    if (m_channel[i].device->GetData(hi, lo) != DataResponse::Success)
+      continue;
+    const u32 errlatch = m_channel[i].in_hi.ERRLATCH.Value();
+    m_channel[i].in_hi.hex = hi;
+    m_channel[i].in_lo.hex = lo;
+    m_channel[i].in_hi.ERRLATCH = errlatch;
+  }
+}
+
+std::pair<u32, u32> SerialInterfaceManager::GetInputRegisters(u32 channel) const
+{
+  if (channel >= MAX_SI_CHANNELS)
+    return {};
+  return {m_channel[channel].in_hi.hex, m_channel[channel].in_lo.hex};
+}
+
 
 SIDevices SerialInterfaceManager::GetDeviceType(int channel) const
 {
