@@ -45,6 +45,7 @@ static bool s_wii_root_initialized = false;
 static std::vector<IOS::HLE::FS::NandRedirect> s_nand_redirects;
 static std::unordered_set<std::string> s_initial_replay_names;
 
+static constexpr u64 BRAWL_TITLE_ID = 0x0001000052534245;
 static constexpr std::string_view BRAWL_REPLAY_VFF =
     "/title/00010000/52534245/data/collect.vff";
 
@@ -160,7 +161,6 @@ static bool InstallBrawlControllerProfiles(
     return true;
   }
 
-  constexpr u64 BRAWL_TITLE_ID = 0x0001000052534245;
   const std::string save_directory = Common::GetTitleDataPath(BRAWL_TITLE_ID);
   const std::string primary_path = save_directory + "/autosv0.bin";
   const auto primary = session_fs->OpenFile(IOS::PID_KERNEL, IOS::PID_KERNEL, primary_path,
@@ -194,6 +194,23 @@ static bool InstallBrawlControllerProfiles(
   return true;
 }
 
+// Without a Brawl save, the offline launchers prompt the player to create one, and that save differs
+// from the bundled deterministic save every NetPlay session expects. Seed the player's NAND with the
+// bundled save instead, as Project+ distributions do. An existing save is never replaced.
+static void SeedBundledBrawlSave(FS::FileSystem* fs)
+{
+  const std::string banner_path = Common::GetTitleDataPath(BRAWL_TITLE_ID) + "/banner.bin";
+  if (fs->GetMetadata(IOS::PID_KERNEL, IOS::PID_KERNEL, banner_path))
+    return;
+
+  const auto bundled_fs =
+      std::make_unique<FS::HostFileSystem>(File::GetSysDirectory() + NETPLAY_SAVE_DIR);
+  if (CopySave(bundled_fs.get(), fs, BRAWL_TITLE_ID))
+    NOTICE_LOG_FMT(CORE, "Wii Save Init: seeded the NAND with the bundled Brawl save");
+  else
+    WARN_LOG_FMT(CORE, "Wii Save Init: could not seed the NAND with the bundled Brawl save");
+}
+
 static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
                                             const BootSessionData& boot_session_data)
 {
@@ -204,6 +221,7 @@ static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
   const bool netplay_replay = boot_session_data.IsNetplayReplay() ||
                               Rollback::IsNetplayReplayPlaying() ||
                               Rollback::IsNetplayReplayInputActive();
+  const bool brawl_replay = !boot_session_data.GetBrawlReplayPath().empty();
   const u64 title_id = SConfig::GetInstance().GetTitleID();
   const auto configured_fs = FS::MakeFileSystem(FS::Location::Configured);
   if (movie.IsRecordingInput())
@@ -220,7 +238,7 @@ static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
     }
   }
 
-  if (netplay_replay ||
+  if (netplay_replay || brawl_replay ||
       (NetPlay::IsNetPlayRunning() && SConfig::GetInstance().bCopyWiiSaveNetplay) ||
       (movie.IsMovieActive() && !movie.IsStartingFromClearSave()))
   {
@@ -301,6 +319,63 @@ static void MoveToBackupIfExists(const std::string& path)
   }
 }
 
+static void StageBrawlReplay(const std::string& replay_file,
+                             const std::shared_ptr<FS::FileSystem>& fs)
+{
+  NOTICE_LOG_FMT(IOS_FS, "Staging Brawl replay {} in the temporary NAND", replay_file);
+
+  // The deterministic Brawl save can contain bundled or previously recorded replay entries.
+  // Native playback must expose exactly the replay selected by the user, so clean only the
+  // temporary session VFF before inserting it. The packaged/configured source save is untouched.
+  std::vector<IOS::HLE::NWC24::VFFFile> existing_replays;
+  const auto read_result = IOS::HLE::NWC24::ReadDirectoryFromVFF(
+      std::string(BRAWL_REPLAY_VFF), "/rp", fs, existing_replays);
+  if (read_result != IOS::HLE::NWC24::WC24_OK)
+  {
+    ERROR_LOG_FMT(IOS_FS, "Could not inspect the temporary Brawl replay directory");
+    return;
+  }
+  for (const auto& existing : existing_replays)
+  {
+    const std::string existing_path = "/rp/" + existing.name;
+    if (IOS::HLE::NWC24::DeleteFileFromVFF(std::string(BRAWL_REPLAY_VFF), existing_path, fs) !=
+        IOS::HLE::NWC24::WC24_OK)
+    {
+      ERROR_LOG_FMT(IOS_FS, "Could not remove existing temporary Brawl replay {}", existing_path);
+      return;
+    }
+  }
+  NOTICE_LOG_FMT(IOS_FS, "Cleared {} existing replay file(s) from the temporary Brawl VFF",
+                 existing_replays.size());
+
+  std::vector<u8> replay_bytes;
+  File::IOFile source(replay_file, "rb");
+  if (!source.IsOpen())
+  {
+    ERROR_LOG_FMT(IOS_FS, "Could not open Brawl replay {}", replay_file);
+    return;
+  }
+
+  replay_bytes.resize(static_cast<size_t>(source.GetSize()));
+  if (!source.ReadBytes(replay_bytes.data(), replay_bytes.size()))
+  {
+    ERROR_LOG_FMT(IOS_FS, "Could not read Brawl replay {}", replay_file);
+    return;
+  }
+
+  std::string replay_name = std::filesystem::path(replay_file).filename().string();
+  const size_t native_name = replay_name.rfind("rp_");
+  if (native_name != std::string::npos)
+    replay_name.erase(0, native_name);
+  replay_name = "/rp/" + replay_name;
+  const auto result = IOS::HLE::NWC24::WriteToVFF(std::string(BRAWL_REPLAY_VFF), replay_name, fs,
+                                                  replay_bytes);
+  if (result != IOS::HLE::NWC24::WC24_OK)
+    ERROR_LOG_FMT(IOS_FS, "Could not insert replay {} into the temporary NAND", replay_file);
+  else
+    INFO_LOG_FMT(IOS_FS, "Inserted replay {} into temporary NAND as {}", replay_file, replay_name);
+}
+
 void InitializeWiiRoot(bool use_temporary, const BootSessionData* boot_session_data)
 {
   ASSERT(!s_wii_root_initialized);
@@ -324,41 +399,6 @@ void InitializeWiiRoot(bool use_temporary, const BootSessionData* boot_session_d
 
     File::SetUserPath(D_SESSION_WIIROOT_IDX, s_temp_wii_root);
 	File::Copy(File::GetSysDirectory() + NETPLAY_SAVE_DIR, s_temp_wii_root);
-
-    if (!replay_file.empty())
-    {
-      NOTICE_LOG_FMT(IOS_FS, "Staging Brawl replay {} in the temporary NAND", replay_file);
-      std::vector<u8> replay_bytes;
-      File::IOFile source(replay_file, "rb");
-      if (!source.IsOpen())
-      {
-        ERROR_LOG_FMT(IOS_FS, "Could not open Brawl replay {}", replay_file);
-      }
-      else
-      {
-        replay_bytes.resize(static_cast<size_t>(source.GetSize()));
-        if (!source.ReadBytes(replay_bytes.data(), replay_bytes.size()))
-        {
-          ERROR_LOG_FMT(IOS_FS, "Could not read Brawl replay {}", replay_file);
-        }
-        else
-        {
-          std::string replay_name = std::filesystem::path(replay_file).filename().string();
-          const size_t native_name = replay_name.rfind("rp_");
-          if (native_name != std::string::npos)
-            replay_name.erase(0, native_name);
-          replay_name = "/rp/" + replay_name;
-          const auto fs = std::make_shared<FS::HostFileSystem>(s_temp_wii_root);
-          const auto result = IOS::HLE::NWC24::WriteToVFF(
-              "/title/00010000/52534245/data/collect.vff", replay_name, fs, replay_bytes);
-          if (result != IOS::HLE::NWC24::WC24_OK)
-            ERROR_LOG_FMT(IOS_FS, "Could not insert replay {} into the temporary NAND", replay_file);
-          else
-            INFO_LOG_FMT(IOS_FS, "Inserted replay {} into temporary NAND as {}", replay_file,
-                         replay_name);
-        }
-      }
-    }
   }
   else
   {
@@ -550,6 +590,14 @@ void InitializeWiiFileSystemContents(
     }
 
     InitializeDeterministicWiiSaves(fs.get(), boot_session_data);
+    // Save initialization can replace Brawl's collect.vff. Stage the selected replay only after
+    // the configured save and controller profiles have reached their final session-NAND state.
+    const std::string replay_file = !boot_session_data.GetBrawlReplayPath().empty() ?
+                                        boot_session_data.GetBrawlReplayPath() :
+                                        Config::Get(Config::MAIN_REPLAY_PLAYBACK_FILE);
+    if (!replay_file.empty())
+      StageBrawlReplay(replay_file, fs);
+
     if (boot_session_data.IsNetplayReplay() || Rollback::IsNetplayReplayPlaying() ||
         Rollback::IsNetplayReplayInputActive())
     {
@@ -571,6 +619,10 @@ void InitializeWiiFileSystemContents(
       }
     }
     CaptureInitialReplayNames(fs);
+  }
+  else
+  {
+    SeedBundledBrawlSave(fs.get());
   }
 
   if (save_redirect)
@@ -609,14 +661,20 @@ void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
   const auto* netplay_settings = boot_session_data.GetNetplaySettings();
   const bool is_netplay_write = netplay_settings && netplay_settings->savedata_write;
   const bool is_netplay_host = netplay_settings && netplay_settings->is_hosting;
+  // Brawl replay playback stages the replay in the temporary NAND. Copying that session back would
+  // overwrite the player's own save with the staged replay and synchronized controller profiles.
+  const bool is_brawl_replay = !boot_session_data.GetBrawlReplayPath().empty() ||
+                               !Config::Get(Config::MAIN_REPLAY_PLAYBACK_FILE).empty();
   const bool cleanup_required = wii_root_is_temporary && !boot_session_data.IsNetplayReplay() &&
+                                !is_brawl_replay &&
                                 (!netplay_settings || (is_netplay_write && is_netplay_host));
 
   INFO_LOG_FMT(CORE,
                "Wii FS Cleanup: cleanup_required = {} (wii_root_is_temporary = {}, "
-               "is netplay = {}, is_netplay_write = {}, is_netplay_host = {})",
+               "is netplay = {}, is_netplay_write = {}, is_netplay_host = {}, "
+               "is_brawl_replay = {})",
                cleanup_required, wii_root_is_temporary, !!netplay_settings, is_netplay_write,
-               is_netplay_host);
+               is_netplay_host, is_brawl_replay);
 
   if (!cleanup_required)
     return;

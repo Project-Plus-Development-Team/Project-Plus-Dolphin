@@ -50,6 +50,14 @@ bool HasBool(const picojson::object& object, std::string_view name)
   return it != object.end() && it->second.is<bool>();
 }
 
+bool HasControllerType(const picojson::object& object, std::string_view name)
+{
+  if (!HasString(object, name))
+    return false;
+  const std::string& value = object.at(std::string{name}).get<std::string>();
+  return value == "gamecube" || value == "wiimote";
+}
+
 ValidationResult ValidateOptionalTypes(const picojson::object& ticket)
 {
   static const std::unordered_set<std::string> string_fields{
@@ -58,7 +66,8 @@ ValidationResult ValidateOptionalTypes(const picojson::object& ticket)
       "replay_output_path",   "replay_input_path",     "replay_path",
       "gecko_codes_path",     "wii_save_data_bin_path", "video_backend",
       "gamecube_memory_card_path", "wii_nand_path",
-      "session_fingerprint",
+      "session_fingerprint",  "base_disc_path",       "replay_game_name",
+      "controller_tag",       "controller_profile",     "controller_type",
   };
   static const std::unordered_set<std::string> bool_fields{
       "stress_test",
@@ -160,7 +169,8 @@ ValidationResult ValidateTicket(const picojson::value& root)
       "full_scan_keep_tracking", "parallel_dirty_compare", "tracked_bitmap_clear",
       "compare_confirmed_ram", "compare_confirmed_video", "stop_ram_compare_on_mismatch",
       "coarse_fifo_timing", "late_vi_guard", "save_replays", "start_fullscreen",
-      "gamecube_memory_card_path", "wii_nand_path", "session_fingerprint"};
+      "gamecube_memory_card_path", "wii_nand_path", "session_fingerprint", "base_disc_path",
+      "replay_game_name", "controller_tag", "controller_profile", "controller_type"};
   for (const auto& [name, unused] : ticket)
   {
     if (!allowed_fields.contains(name))
@@ -249,11 +259,60 @@ ValidationResult ValidateTicket(const picojson::value& root)
     if (stress && !ticket.contains("rollback_window_override"))
       return Invalid("Rollback stress requires an explicit rollback window");
   }
+  else if (mode == "offline")
+  {
+    if (!HasString(ticket, "game_path") || !HasString(ticket, "game_id") ||
+        !HasInteger(ticket, "game_revision", 0, 65535) ||
+        !HasString(ticket, "brawl_iso_path", true) ||
+        !HasString(ticket, "project_plus_sd_path", true) ||
+        !HasString(ticket, "sd_card_path", true) ||
+        !HasString(ticket, "base_disc_path", true) ||
+        !HasString(ticket, "gecko_codes_path", true) ||
+        !HasString(ticket, "wii_save_data_bin_path", true) ||
+        !HasString(ticket, "replay_game_name", true) ||
+        !HasString(ticket, "controller_tag", true) ||
+        !HasString(ticket, "controller_profile", true) ||
+        !HasControllerType(ticket, "controller_type") ||
+        !HasInteger(ticket, "aspect_ratio", 0, 5) || !HasString(ticket, "video_backend") ||
+        !HasInteger(ticket, "internal_resolution", 1, 12) ||
+        !HasBool(ticket, "disable_project_plus_music") || !HasBool(ticket, "start_fullscreen") ||
+        !HasString(ticket, "gamecube_memory_card_path", true) ||
+        !HasString(ticket, "wii_nand_path", true) || !HasBool(ticket, "save_replays") ||
+        !HasInteger(ticket, "input_delay_override", 0, 0))
+    {
+      return Invalid("Managed offline fields are missing or malformed");
+    }
+    // Offline play keeps the player's own saves; the match saves stay deterministic.
+    if (ticket.at("save_replays").get<bool>() ||
+        !ticket.at("gamecube_memory_card_path").get<std::string>().empty() ||
+        !ticket.at("wii_nand_path").get<std::string>().empty() ||
+        !ticket.at("wii_save_data_bin_path").get<std::string>().empty())
+    {
+      return Invalid("Offline play keeps the player's own saves");
+    }
+    const std::string& video_backend = ticket.at("video_backend").get<std::string>();
+    if (video_backend != "D3D" && video_backend != "D3D12" && video_backend != "Vulkan" &&
+        video_backend != "OGL")
+    {
+      return Invalid("The video backend is invalid");
+    }
+    if (ticket.at("controller_tag").get<std::string>().empty() !=
+        ticket.at("controller_profile").get<std::string>().empty())
+    {
+      return Invalid("Offline controller tag and profile must be supplied together");
+    }
+  }
   else if (mode == "netplay_replay" || mode == "replay")
   {
     if (!HasString(ticket, "brawl_iso_path", true) ||
         !HasString(ticket, "project_plus_sd_path", true) ||
         !HasString(ticket, "sd_card_path", true) || !HasString(ticket, "game_path", true) ||
+        !HasString(ticket, "base_disc_path", true) ||
+        !HasString(ticket, "gecko_codes_path", true) ||
+        !HasString(ticket, "wii_save_data_bin_path", true) ||
+        !HasString(ticket, "replay_game_name", true) ||
+        !HasString(ticket, "controller_tag", true) ||
+        !HasString(ticket, "controller_profile", true) ||
         !HasString(ticket, "replay_path") || !HasInteger(ticket, "aspect_ratio", 0, 5) ||
         !HasString(ticket, "video_backend") ||
         !HasInteger(ticket, "internal_resolution", 1, 12) ||
@@ -274,6 +333,11 @@ ValidationResult ValidateTicket(const picojson::value& root)
         !ticket.at("wii_nand_path").get<std::string>().empty())
     {
       return Invalid("GameCube memory-card and Wii NAND overrides are mutually exclusive");
+    }
+    if (ticket.at("controller_tag").get<std::string>().empty() !=
+        ticket.at("controller_profile").get<std::string>().empty())
+    {
+      return Invalid("Replay controller tag and profile must be supplied together");
     }
   }
   else

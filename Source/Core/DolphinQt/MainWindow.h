@@ -48,6 +48,7 @@ class NetPlaySetupDialog;
 class NetworkWidget;
 class RegisterWidget;
 class RenderWidget;
+class ReplayControlBar;
 class SearchBar;
 class SettingsWindow;
 class SkylanderPortalWindow;
@@ -257,6 +258,7 @@ private:
   GameList* m_game_list;
   GameCount* m_game_count;
   RenderWidget* m_render_widget = nullptr;
+  ReplayControlBar* m_replay_control_bar = nullptr;
   bool m_rendering_to_main;
   bool m_stop_confirm_showing = false;
   bool m_stop_requested = false;
@@ -285,6 +287,8 @@ private:
     std::string project_plus_sd_path;
     std::string sd_card_path;
     std::string game_path;
+    std::string base_disc_path;
+    std::string replay_game_name;
     std::string game_id;
     u16 game_revision = 0;
     u8 game_platform = 2;

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <optional>
+#include <vector>
 
 #include "Common/BlockingLoop.h"
 #include "Common/CommonTypes.h"
@@ -52,10 +53,17 @@ public:
   void Shutdown();
   void Prepare();  // Must be called from the CPU thread.
   void DoState(PointerWrap& f);
+  void DoStateRollbackCPU(PointerWrap& f);
+  void ApplyRollbackFifoState();
   void PauseAndLock();
   void RestoreState(bool was_running);
   void UpdateWantDeterminism(bool want);
   bool UseDeterministicGPUThread() const { return m_use_deterministic_gpu_thread; }
+  bool UseDeterministicGPUThreadForDecoding() const
+  {
+    return m_use_deterministic_gpu_thread &&
+           !m_rollback_batch_cpu_execution.load(std::memory_order_acquire);
+  }
   bool UseSyncGPU() const { return m_config_sync_gpu; }
 
   // In deterministic GPU thread mode this waits for the GPU to be done with pending work.
@@ -72,6 +80,15 @@ public:
   void RunGpu();
   void WakeGpuForBlockingRequest();
   void SetRollbackSnapshotExecutionSuspended(bool suspended);
+  // A rollback correction batch owns deterministic FIFO execution on the CPU thread. Entering
+  // drains the video thread once and keeps ordinary FIFO decoding suspended until the corrected
+  // history has caught up. Blocking video-state requests are still serviced by the video thread.
+  bool BeginRollbackBatchExecution();
+  void EndRollbackBatchExecution();
+  bool IsRollbackBatchExecutionActive() const
+  {
+    return m_rollback_batch_cpu_execution.load(std::memory_order_acquire);
+  }
   void GpuMaySleep();
   void RunGpuLoop();
   void ExitGpuLoop();
@@ -92,6 +109,9 @@ private:
 
   Common::Flag m_emu_running_state;
   std::atomic<bool> m_rollback_snapshot_execution_suspended{false};
+  std::atomic<bool> m_rollback_batch_cpu_execution{false};
+  std::vector<u8> m_rollback_fifo_tail;
+  bool m_rollback_fifo_restore_pending = false;
 
   // Most of this array is unlikely to be faulted in...
   u8 m_fifo_aux_data[FIFO_SIZE]{};

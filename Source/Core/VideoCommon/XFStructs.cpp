@@ -265,7 +265,7 @@ void LoadIndexedXF(CPArray array, u32 index, u16 address, u8 size)
   u32* newData;
   auto& system = Core::System::GetInstance();
   auto& fifo = system.GetFifo();
-  if (fifo.UseDeterministicGPUThread())
+  if (fifo.UseDeterministicGPUThreadForDecoding())
   {
     newData = static_cast<u32*>(fifo.PopFifoAuxBuffer(buf_size));
   }

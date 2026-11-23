@@ -208,15 +208,9 @@ const std::string& BootSessionData::GetBrawlReplayPath() const
   return m_brawl_replay_path;
 }
 
-bool BootSessionData::IsProjectPlusReplay() const
-{
-  return m_project_plus_replay;
-}
-
-void BootSessionData::SetBrawlReplay(std::string replay_path, bool project_plus)
+void BootSessionData::SetBrawlReplay(std::string replay_path)
 {
   m_brawl_replay_path = std::move(replay_path);
-  m_project_plus_replay = project_plus;
 }
 
 BootParameters::BootParameters(Parameters&& parameters_, BootSessionData boot_session_data_)

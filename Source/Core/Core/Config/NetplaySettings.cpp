@@ -49,6 +49,7 @@ const Info<u32> NETPLAY_ROLLBACK_INPUT_DELAY{{System::Main, "NetPlay", "Rollback
 const Info<u32> NETPLAY_ROLLBACK_FRAME_BOUNDARY{
     {System::Main, "NetPlay", "RollbackFrameBoundary"}, 5};
 
+const Info<bool> NETPLAY_ENABLE_INGAME_CHAT{{System::Main, "NetPlay", "EnableInGameChat"}, true};
 const Info<bool> NETPLAY_BRAWL_MUSIC_OFF{{System::Main, "NetPlay", "BrawlMusicOff"}, false};
 const Info<bool> NETPLAY_SPECTATOR_MODE{{System::Main, "NetPlay", "IsSpectator"}, false};
 const Info<bool> NETPLAY_ROLLBACK_DEBUG_P2_CSTICK{

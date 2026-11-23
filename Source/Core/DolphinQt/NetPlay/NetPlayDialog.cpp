@@ -982,8 +982,12 @@ void NetPlayDialog::OnMsgStartGame()
 {
   DisplayMessage(tr("Started game"), "green");
 
-  g_netplay_chat_ui = std::make_unique<NetPlayChatUI>(
-      m_nickname, [this](const std::string& message) { SendMessage(message); });
+  g_netplay_chat_ui.reset();
+  if (Config::Get(Config::NETPLAY_ENABLE_INGAME_CHAT))
+  {
+    g_netplay_chat_ui = std::make_unique<NetPlayChatUI>(
+        m_nickname, [this](const std::string& message) { SendMessage(message); });
+  }
 
   if (m_host_input_authority && Settings::Instance().GetNetPlayClient()->GetNetSettings().golf_mode)
   {

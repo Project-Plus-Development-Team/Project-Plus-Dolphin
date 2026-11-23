@@ -1,46 +1,90 @@
-name: Project+ Dolphin Builder
+name: Brawlback Dolphin Builder
+run-name: nightly (${{ github.sha }})
 
 on:
   push:
-    tags:
-      - 'v*'  # Triggers on tags starting with 'v' (e.g., v1.0)
-  pull_request:
     branches:
       - master
 
-jobs: 
+permissions:
+  contents: read
+
+concurrency:
+  group: dolphin-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
   build_windows_x86_64:
     name: Windows Build
     runs-on: windows-latest
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 2G
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v4
       with:
-        repository: Project-Plus-Development-Team/Project-Plus-Dolphin
+        ref: ${{ github.sha }}
+        submodules: recursive
         fetch-depth: 0
         fetch-tags: true
-    - name: Setup Submodules
-      run: git config --global --add safe.directory . && git submodule update --init --recursive
-    - name: Set Version
+    - name: Set up MSVC
+      uses: ilammy/msvc-dev-cmd@v1.13.0
+      with:
+        arch: x64
+    - name: Cache Windows compiler outputs
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.SCCACHE_DIR }}
+        key: Windows-sccache-v1-${{ runner.arch }}-${{ github.sha }}
+        restore-keys: Windows-sccache-v1-${{ runner.arch }}-
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: v0.16.0
+    - name: Configure CMake
+      run: >-
+        cmake -S . -B build -G Ninja
+        "-DCMAKE_TOOLCHAIN_FILE=CMake/DolphinToolchain.cmake"
+        -DARCH=x86_64
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_C_COMPILER=cl
+        -DCMAKE_CXX_COMPILER=cl
+        -DCMAKE_C_COMPILER_LAUNCHER=sccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+        -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+        -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+        "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=${{ github.workspace }}/Binary/x64"
+    - name: Build
+      run: cmake --build build --config Release --parallel 4
+    - name: Verify Build Artifact
       shell: pwsh
       run: |
-        if ($env:GITHUB_REF_TYPE -eq 'tag') {
-          $version = $env:GITHUB_REF_NAME
-        } else {
-          $describe = git describe --always --long --dirty
-          $version = [regex]::Replace($describe, '(-0)?-[^-]+((-dirty)?)$', '$2')
+        foreach ($path in @('Binary/x64/Dolphin.exe', 'Binary/x64/Qt6Core.dll', 'Binary/x64/Sys')) {
+          if (!(Test-Path $path)) { throw "Missing build artifact: $path" }
         }
-        "DOLPHINVER=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-    - name: Configure CMake
-      run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=CMake/DolphinToolchain.cmake" -DARCH=x86_64
-    - name: Build
-      run: cmake --build build --config Release --parallel
-    - name: Upload Build Artifact
+    - name: Package Dolphin ZIP
+      shell: bash
+      run: |
+        archive=Brawlback-Dolphin-Windows-x86_64.zip
+        mkdir -p build/package/Dolphin build/uploads
+        cp -a Binary/x64/. build/package/Dolphin/
+        mkdir -p build/package/Dolphin/User
+        cp -a Data/user/. build/package/Dolphin/User/
+        (cd build/package && cmake -E tar cf "../uploads/$archive" --format=zip Dolphin)
+        (cd build/uploads && cmake -E sha256sum "$archive" > "$archive.sha256")
+    - name: Upload Dolphin ZIP
       uses: actions/upload-artifact@v4
       with:
-        name: Project-Plus-Dolphin-Windows-${{ env.DOLPHINVER }}
-        path: Binary/x64/
-        
+        name: Brawlback-Dolphin-Windows-x86_64
+        path: |
+          build/uploads/Brawlback-Dolphin-Windows-x86_64.zip
+          build/uploads/Brawlback-Dolphin-Windows-x86_64.zip.sha256
+        compression-level: 0
+        if-no-files-found: error
+
   build_macos:
     name: macOS Build
     runs-on: macos-15-intel
@@ -55,8 +99,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
-          repository: Project-Plus-Development-Team/Project-Plus-Dolphin
-          ref: master
+          ref: ${{ github.sha }}
           submodules: recursive
           fetch-depth: 0
           fetch-tags: true
@@ -77,7 +120,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/deps
-          key: macOS deps ${{ hashFiles('.github/workflows/scripts/macos/build-dependencies.sh') }}
+          key: macOS-${{ runner.os }}-${{ runner.arch }}-deps-${{ hashFiles('.github/workflows/scripts/macos/build-dependencies.sh') }}
 
       - name: Build Dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -88,7 +131,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/moltenvk
-          key: macOS MoltenVK ${{ hashFiles('Externals/MoltenVK') }}
+          key: macOS-${{ runner.os }}-${{ runner.arch }}-MoltenVK-${{ hashFiles('Externals/MoltenVK/**') }}
 
       - name: Build MoltenVK
         if: steps.cache-moltenvk.outputs.cache-hit != 'true'
@@ -113,7 +156,7 @@ jobs:
       # -- SETUP CCACHE - https://cristianadam.eu/20200113/speeding-up-c-plus-plus-github-actions-using-ccache/
       - name: Prepare ccache timestamp
         id: ccache_cache_timestamp
-        run: echo "timestamp=$(date -u "+%Y-%m-%d-%H;%M;%S")" >> $GITHUB_OUTPUT
+        run: echo "timestamp=$(date -u "+%Y-%m-%d-%H;%M;%S")" >> "$GITHUB_OUTPUT"
 
       - name: Cache ccache cache
         uses: actions/cache@v4
@@ -146,251 +189,223 @@ jobs:
           cmake -DCMAKE_OSX_ARCHITECTURES=x86_64 \
                 -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
                 -DCMAKE_SYSTEM_NAME=Darwin \
-                -DCMAKE_OSX_DEPLOYMENT_TARGET=11.00 \
-                "${COMMON_ARGS[@]}" \
-                -B build .
-          cmake -DCMAKE_OSX_ARCHITECTURES=arm64 \
-                -DCMAKE_SYSTEM_PROCESSOR=arm64 \
-                -DCMAKE_SYSTEM_NAME=Darwin \
                 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
                 "${COMMON_ARGS[@]}" \
-                -B build-arm .
-
-      - name: Purge .git for space reasons
-        run: rm -rf /home/runner/work/Project-Plus-Dolphin-src/.git
+                -B build .
       - name: Build Dolphin (x86_64)
         working-directory: build
         run: |
           ccache -p
           ccache -s
           ccache -z
-          ninja project-plus-dolphin
+          ninja build_final_bundle
           ccache -s
 
-      #- name: Build Dolphin (arm64)
-      #  working-directory: build-arm
-      #  run: |
-      #    ccache -p
-      #    ccache -s
-      #    ccache -z
-      #    ninja project-plus-dolphin
-      #    ccache -s 
-
-      - name: Prepare Build Artifacts
-        id: create-artifact
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_NUM: ${{ github.event.pull_request.number }}
-          PR_SHA: ${{ github.event.pull_request.head.sha }}
+      - name: Package Dolphin ZIP
         run: |
-          lipo -create build/Binaries/DolphinQt.app/Contents/MacOS/DolphinQt -o dolphin # build-arm/Binaries/DolphinQt.app/Contents/MacOS/DolphinQt
-          mv dolphin build/Binaries/DolphinQt.app/Contents/MacOS/DolphinQt
-          TAG="$(git tag --points-at HEAD)"
-          if [ ! -z "$TAG" ]; then
-            SUFFIX="$TAG"
-          elif [ "$EVENT_NAME" == "pull_request" ]; then
-            PR_TITLE=$(echo "${PR_TITLE}" | tr -cd '[a-zA-Z0-9[:space:]]_-')
-            SUFFIX="pr[$PR_NUM]-sha[$PR_SHA]-title[$PR_TITLE"
-            SUFFIX=$(printf "%.99s]" "$SUFFIX")
-          else
-            SUFFIX="sha[$(git rev-parse --short HEAD)]"
-          fi
-          APPNAME="Project-Plus-Dolphin-macOS-$SUFFIX"
-          mv build/Binaries/DolphinQt.app "$APPNAME.app"
-          tar --options xz:compression-level=9 -cvJf "$APPNAME.tar.xz" "$APPNAME.app"
-          echo "name=$APPNAME" >> "$GITHUB_OUTPUT"
+          test -x build/Binaries/Dolphin.app/Contents/MacOS/Dolphin
+          lipo build/Binaries/Dolphin.app/Contents/MacOS/Dolphin -verify_arch x86_64
+          archive=Brawlback-Dolphin-macOS-x86_64.zip
+          mkdir -p build/package/Dolphin build/uploads
+          cp -a build/Binaries/Dolphin.app build/package/Dolphin/
+          mkdir -p build/package/Dolphin/User
+          cp -a Data/user/. build/package/Dolphin/User/
+          (cd build/package && cmake -E tar cf "../uploads/$archive" --format=zip Dolphin)
+          (cd build/uploads && cmake -E sha256sum "$archive" > "$archive.sha256")
 
-      - name: Upload Artifact
+      - name: Upload Dolphin ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.create-artifact.outputs.name }}
-          path: "*.tar.xz"
-          
-  build_flatpak:
-    name: Flatpak Build
-    runs-on: ubuntu-latest
-    container:
-      image: bilelmoussaoui/flatpak-github-actions:gnome-nightly
-      options: --privileged
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        fetch-tags: true
-    - name: Set Version
-      run: |
-        if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-          VERSION="$GITHUB_REF_NAME"
-        elif command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
-          DESCRIBE=$(git describe --always --long --dirty)
-          VERSION=$(echo "$DESCRIBE" | sed -E 's/(-0)?-[^-]+((-dirty)?)$/\2/')
-        else
-          VERSION="sha-${GITHUB_SHA:0:7}"
-        fi
-        echo "DOLPHINVER=$VERSION" >> $GITHUB_ENV
-    - name: Purge .git for space reasons
-      run: rm -rf /home/runner/work/Project-Plus-Dolphin-src/.git && rm -rf /home/runner/actions-runner/cached/_diag/* && rm -rf /home/runner/actions-runner/_work/_temp/ && rm -rf /home/runner/actions-runner/_work/_tool/*
-    - name: Setup Packages
-      run: |
-        flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo && \
-        flatpak install org.kde.Sdk//5.15 org.kde.Platform//5.15 -y && \
-        dnf install libusb1-devel cmake git gcc-c++ libXext-devel libgudev qt6-qtbase-devel systemd-devel openal-soft-devel libevdev-devel libao-devel SOIL-devel libXrandr-devel pulseaudio-libs-devel bluez-libs-devel p7zip SDL2-devel make automake gcc gcc-c++ kernel-devel -y
-    - name: Pin Flatpak manifest to workflow ref
-      run: |
-        sed -i '/^[[:space:]]*tag:[[:space:]]/d' Distribution/flatpak/flatpak.yml
-        sed -i '/^[[:space:]]*commit:[[:space:]]/d' Distribution/flatpak/flatpak.yml
-        sed -i "/^[[:space:]]*url:[[:space:]]*https:\/\/github.com\/Project-Plus-Development-Team\/Project-Plus-Dolphin$/a\\        commit: ${GITHUB_SHA}" Distribution/flatpak/flatpak.yml
-        if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-          sed -i "/^[[:space:]]*url:[[:space:]]*https:\/\/github.com\/Project-Plus-Development-Team\/Project-Plus-Dolphin$/a\\        tag: ${GITHUB_REF_NAME}" Distribution/flatpak/flatpak.yml
-        fi
-        grep -n "^[[:space:]]*\(tag:\|commit:\)" Distribution/flatpak/flatpak.yml
-    - name: Run Flatpak Builder
-      uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-      with:
-        manifest-path: Distribution/flatpak/flatpak.yml
-        bundle: Project-Plus-Dolphin-${{ env.DOLPHINVER }}.flatpak
-        
+          name: Brawlback-Dolphin-macOS-x86_64
+          path: |
+            build/uploads/Brawlback-Dolphin-macOS-x86_64.zip
+            build/uploads/Brawlback-Dolphin-macOS-x86_64.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+
   build_appimage:
-    name: AppImage Build
+    name: Linux Build (AppImage)
     runs-on: ubuntu-24.04
     env:
-      yaqti: 6.7.3
+      CCACHE_MAXSIZE: 200M
     steps:
-    - name: Checkout Upstream Repo
+    - name: Checkout Repository
       uses: actions/checkout@v4
       with:
-        repository: Project-Plus-Development-Team/Project-Plus-Dolphin
-        ref: master
+        ref: ${{ github.sha }}
+        submodules: recursive
         fetch-depth: 0
         fetch-tags: true
 
-    - name: Checkout Submodules
-      if: steps.cache-submodules.outputs.cache-hit != 'true'
-      run: git submodule update --init --recursive -j $(getconf _NPROCESSORS_ONLN)
-
     - name: Set Version
       run: |
-        if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-          VERSION="$GITHUB_REF_NAME"
-        else
-          DESCRIBE=$(git describe --always --long --dirty)
-          VERSION=$(echo "$DESCRIBE" | sed -E 's/(-0)?-[^-]+((-dirty)?)$/\2/')
-        fi
-        echo "DOLPHINVER=$VERSION" >> $GITHUB_ENV
+        echo "DOLPHINVER=$(git describe --tags --always --long)" >> "$GITHUB_ENV"
 
-    - name: Checkout AppImage Repo
-      uses: actions/checkout@v4
-      with:
-          clean: false
-          path: ci
-
-    # Runs the Dolphin action
-    - name: Get Date
-      id: get-date
-      run: |
-        echo "date=$(/bin/date -u "+%Y%m%d")" >> $GITHUB_OUTPUT
-      shell: bash
-    - name: cache
+    - name: Cache ccache
       uses: actions/cache@v4
       with:
-        path: ~/.ccache
-        key: build-ccache-${{ steps.get-date.outputs.date }}
-        restore-keys: |
-          build-ccache-
-      env:
-        CCACHE_MAXSIZE: 200M
-    - name: Install Qt
-      run: |
-        curl -sLO https://files.pythonhosted.org/packages/47/42/351389ca36c7adfc5f4e92d086cdb2bdbde13f1b89ee882f4a1cab2183ac/yaqti-2021.7.29-py3-none-any.whl
-        python3 -m pip install yaqti-2021.7.29-py3-none-any.whl
-        pyver=$(python3 --version | awk '{print $2}')
-        curl -sL https://raw.githubusercontent.com/qurious-pixel/yaqti/fetch/yaqti/fetchers.py -o $HOME/.local/lib/python${pyver%.*}/site-packages/yaqti/fetchers.py
-        python -m yaqti install --os linux --platform desktop --version ${{ env.yaqti }} --modules linux_gcc_64 --set-envs --install-deps
+        path: ~/.cache/ccache
+        key: Linux-ccache-${{ github.sha }}
+        restore-keys: Linux-ccache-
+
     - name: Install Packages
       run: |
-        sudo apt-get install -y build-essential dialog dpkg libbluetooth-dev liblz4-dev liblzma-dev libssl-dev libopus-dev libpng-dev libsystemd-dev \
-        libzip-dev libzstd-dev zlib1g-dev libasound2-dev libpulse-dev pulseaudio p7zip p7zip-full libsfml-dev libminiupnpc-dev libmbedtls-dev libpugixml-dev \
-        libbz2-dev liblzo2-dev libxi-dev libavcodec-dev libudev-dev libusb-1.0-0-dev libevdev-dev libc6-dev libhidapi-dev libavformat-dev libavdevice-dev \
-        libfmt-dev libwayland-dev libxrandr-dev libglu1-mesa-dev libcurl4-openssl-dev x11-utils zenity wget curl git gettext ccache make cmake ninja-build \
-        libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-icccm4 libxcb-image0-dev libxcb-cursor-dev libspng-dev
-    - name: Purge .git for space reasons
-      run: rm -rf /home/runner/work/Project-Plus-Dolphin-src/.git
-    - name: Update Patchelf
-      run: |
-        PATCHELFVER=0.14.5
-        curl -sL https://github.com/NixOS/patchelf/releases/download/${PATCHELFVER}/patchelf-${PATCHELFVER}-x86_64.tar.gz -o /tmp/patchelf.tar.gz
-        tar -xvf /tmp/patchelf.tar.gz --directory /tmp/ ./bin/patchelf --strip-components=2 
-        sudo mv /tmp/patchelf /usr/bin
-        patchelf --version
+        sudo apt-get update
+        sudo apt-get install -y build-essential gcc-13 g++-13 pkg-config dialog libbluetooth-dev liblz4-dev liblzma-dev libssl-dev libopus-dev libpng-dev libsystemd-dev \
+        libzip-dev libzstd-dev zlib1g-dev libasound2-dev libpulse-dev libsfml-dev libminiupnpc-dev libmbedtls-dev libpugixml-dev \
+        libbz2-dev liblzo2-dev libxi-dev libavcodec-dev libudev-dev libusb-1.0-0-dev libevdev-dev libhidapi-dev libavformat-dev libavdevice-dev \
+        libfmt-dev libwayland-dev libxrandr-dev libglu1-mesa-dev libcurl4-openssl-dev zenity wget curl git gettext ccache cmake ninja-build \
+        libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-icccm4 libxcb-image0-dev libxcb-cursor-dev libspng-dev libxkbcommon-x11-0 libegl1 libfuse2 xvfb xauth
+
+    - name: Install Qt
+      uses: jurplel/install-qt-action@v4
+      with:
+        version: '6.7.3'
+        arch: linux_gcc_64
+        aqtversion: '==3.3.0'
+        cache: true
+
     - name: Build Dolphin
       run: |
-        export Qt_DIR="${{github.workspace}}/qt/${{ env.yaqti }}/gcc_64/lib/cmake/Qt6"
-        mkdir -p "$HOME/.ccache"
-        mkdir build
-        cd build
-        cmake .. -GNinja -DCMAKE_C_COMPILER=/usr/lib/ccache/gcc-13 -DCMAKE_CXX_COMPILER=/usr/lib/ccache/g++-13 -DCMAKE_PREFIX_PATH="${{github.workspace}}/qt/${{ env.yaqti }}/gcc_64/" -Ddatadir:PATH="share/project-plus-dolphin" -DBIN_INSTALL_DIR="install/usr/bin" -DCMAKE_INSTALL_PREFIX="install/usr" -DINC_INSTALL_DIR="install/usr/include" -DLIB_INSTALL_DIR="install/usr/lib" -DPKGCONFIG_INSTALL_DIR="install/usr/lib/pkgconfig" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DENABLE_NOGUI=OFF
-        ninja
+        cmake -S . -B build -GNinja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
+          -DCMAKE_INSTALL_PREFIX=/usr -Ddatadir:PATH=share/brawlback-dolphin \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DENABLE_NOGUI=OFF
+        cmake --build build --parallel 4
+
     - name: Install Dolphin
-      run: |
-        cd build
-        ninja install
-    - name: Package Dolphin-Binary
-      run: |
-        mkdir -p $GITHUB_WORKSPACE/{artifacts,uploads}
-        cp -P build/install/usr/bin/project-plus-dolphin $GITHUB_WORKSPACE/artifacts
+      run: DESTDIR="$GITHUB_WORKSPACE/build/AppDir" cmake --install build
+
     - name: Package Dolphin-AppImage
-      env:
-        QT_BASE_DIR: /qt/${{ env.yaqti }}/gcc_64
-        QTDIR: $QT_BASE_DIR
       run: |
-        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${GITHUB_WORKSPACE}/qt/${{ env.yaqti }}/gcc_64/lib/
-        export PATH=$QT_BASE_DIR/bin:$PATH
-        echo "PATH $PATH"
-        sudo ln -s ${GITHUB_WORKSPACE}/$(find qt/ -name qmake) /usr/bin
-        qmake -v
-        cd /tmp 
-        curl -sSfLO "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
-        curl -sSfLO "https://github.com/AppImage/AppImageUpdate/releases/download/continuous/AppImageUpdate-x86_64.AppImage"
-        chmod a+x linuxdeploy*.AppImage
-        chmod a+x AppImageUpdate-x86_64.AppImage
-        ./linuxdeploy-x86_64.AppImage --appimage-extract
-        curl -sSfL "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage" -o /tmp/squashfs-root/usr/bin/linuxdeploy-plugin-qt.AppImage
-        chmod a+x /tmp/squashfs-root/usr/bin/linuxdeploy-plugin-qt.AppImage
-        mv /tmp/squashfs-root/usr/bin/patchelf /tmp/squashfs-root/usr/bin/patchelf.orig
-        sudo cp /usr/bin/patchelf /tmp/squashfs-root/usr/bin/patchelf
-        cd $GITHUB_WORKSPACE
-        mkdir -p squashfs-root
-        cp -a build/install/usr $GITHUB_WORKSPACE/squashfs-root/
-        cp Data/project-plus-dolphin.svg ./squashfs-root/project-plus-dolphin.svg
-        cp Data/project-plus-dolphin.desktop ./squashfs-root/project-plus-dolphin.desktop
-        curl -sSfL https://github.com/AppImage/AppImageKit/releases/download/continuous/runtime-x86_64 -o ./squashfs-root/runtime
-        curl -sSfL "https://github.com/RPCS3/AppImageKit-checkrt/releases/download/continuous2/AppRun-patched-x86_64" -o ./squashfs-root/AppRun-patched
-        cp ci/Distribution/appimage/{AppRun,update.sh} ./squashfs-root/
-        mv /tmp/AppImageUpdate-x86_64.AppImage ./squashfs-root/usr/bin/AppImageUpdate
-        echo ${{ env.DOLPHINVER }} > ./squashfs-root/version.txt
-        chmod a+x ./squashfs-root/AppRun
-        chmod a+x ./squashfs-root/runtime
-        chmod a+x ./squashfs-root/AppRun-patched
-        chmod a+x ./squashfs-root/update.sh
-        export UPD_INFO="gh-releases-zsync|Project-Plus-Development-Team|Project-Plus-Dolphin|continuous|Project+_Dolphin-x86_64.AppImage.zsync"
-        /tmp/squashfs-root/AppRun --appdir="$GITHUB_WORKSPACE"/squashfs-root/ --plugin qt -d "$GITHUB_WORKSPACE"/squashfs-root/project-plus-dolphin.desktop -i "$GITHUB_WORKSPACE"/squashfs-root/project-plus-dolphin.svg \
-        --exclude-library=libglib* --output appimage
-        ls . | grep *.AppImage
-        mv $(ls . | grep *.AppImage) $GITHUB_WORKSPACE/artifacts
-        ls -al $GITHUB_WORKSPACE/artifacts
-        sed -i 's/AppRun.wrapped/AppRun-patched/g' "$GITHUB_WORKSPACE"/squashfs-root/AppRun
-        cat "$GITHUB_WORKSPACE"/squashfs-root/AppRun
-        /tmp/squashfs-root/usr/bin/linuxdeploy-plugin-appimage --appdir="$GITHUB_WORKSPACE"/squashfs-root/
-        ls . | grep *.AppImage
-        mv Project+_Dolphin-x86_64.AppImage $GITHUB_WORKSPACE/uploads/Dolphin_${DOLPHINVER}.AppImage
-        ls -al $GITHUB_WORKSPACE/uploads
-      continue-on-error: true
-    - name: Upload Static Build
+        set -euo pipefail
+
+        : "${QT_ROOT_DIR:?Qt installation directory is required}"
+        : "${DOLPHINVER:?Build version is required}"
+
+        WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+        APPDIR="$WORKSPACE/build/AppDir"
+        TOOLS="$WORKSPACE/build/appimage-tools"
+        mkdir -p "$TOOLS" "$WORKSPACE/build/uploads"
+
+        export QMAKE="$QT_ROOT_DIR/bin/qmake"
+        export PATH="$QT_ROOT_DIR/bin:$PATH"
+        export LD_LIBRARY_PATH="$QT_ROOT_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        # Run the deployment tools without requiring a FUSE mount on the runner.
+        export APPIMAGE_EXTRACT_AND_RUN=1
+
+        cd "$TOOLS"
+        curl -fL --retry 3 -o linuxdeploy-x86_64.AppImage \
+          https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+        curl -fL --retry 3 -o linuxdeploy-plugin-qt-x86_64.AppImage \
+          https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+        curl -fL --retry 3 -o "$APPDIR/usr/bin/AppImageUpdate" \
+          https://github.com/AppImage/AppImageUpdate/releases/download/continuous/AppImageUpdate-x86_64.AppImage
+        curl -fL --retry 3 -o "$APPDIR/AppRun-patched" \
+          https://github.com/RPCS3/AppImageKit-checkrt/releases/download/continuous2/AppRun-patched-x86_64
+        chmod +x linuxdeploy*.AppImage "$APPDIR/usr/bin/AppImageUpdate" "$APPDIR/AppRun-patched"
+
+        cp "$WORKSPACE/Data/brawlback-dolphin.svg" "$APPDIR/"
+        cp "$WORKSPACE/Data/brawlback-dolphin.desktop" "$APPDIR/"
+        cp "$WORKSPACE/Distribution/appimage/"{AppRun,update.sh} "$APPDIR/"
+        chmod +x "$APPDIR/AppRun" "$APPDIR/update.sh"
+        printf '%s\n' "$DOLPHINVER" > "$APPDIR/version.txt"
+        # File::GetSysDirectory checks beside the executable before the compiled-in path.
+        ln -sfn ../share/brawlback-dolphin/Sys "$APPDIR/usr/bin/Sys"
+        test -d "$APPDIR/usr/bin/Sys"
+
+        ./linuxdeploy-x86_64.AppImage --appimage-extract >/dev/null
+        mv linuxdeploy-plugin-qt-x86_64.AppImage squashfs-root/usr/bin/linuxdeploy-plugin-qt.AppImage
+        ./squashfs-root/AppRun --appdir="$APPDIR" --plugin qt \
+          --desktop-file="$APPDIR/brawlback-dolphin.desktop" \
+          --icon-file="$APPDIR/brawlback-dolphin.svg" --exclude-library='libglib*'
+
+        export LDAI_OUTPUT="$WORKSPACE/build/uploads/Brawlback_Dolphin-x86_64.AppImage"
+        export LDAI_UPDATE_INFORMATION="gh-releases-zsync|Brawlback-Team|Brawlback-Dolphin|continuous|Brawlback_Dolphin-x86_64.AppImage.zsync"
+        ./squashfs-root/usr/bin/linuxdeploy-plugin-appimage --appdir="$APPDIR"
+        test -s "$LDAI_OUTPUT"
+
+    - name: Verify AppImage
+      env:
+        QT_QPA_PLATFORM: xcb
+      run: |
+        test -s build/uploads/Brawlback_Dolphin-x86_64.AppImage
+        cd build
+        uploads/Brawlback_Dolphin-x86_64.AppImage --appimage-extract >/dev/null
+        test -d squashfs-root/usr/bin/Sys
+        xvfb-run -a env -u LD_LIBRARY_PATH -u QT_PLUGIN_PATH -u QML2_IMPORT_PATH \
+          APPDIR="$PWD/squashfs-root" squashfs-root/AppRun --version
+
+    - name: Upload AppImage
       uses: actions/upload-artifact@v4
       with:
-        name: Project-Plus-Dolphin-AppImage-${{ env.DOLPHINVER }}
-        path: uploads/
-      env:
-        DEFAULT_BRANCH: git-actions
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        name: Brawlback-Dolphin-AppImage-${{ env.DOLPHINVER }}
+        path: build/uploads/*.AppImage
+        if-no-files-found: error
+
+    - name: Package Dolphin ZIP
+      run: |
+        archive=Brawlback-Dolphin-Linux-x86_64.zip
+        mkdir -p build/package/Dolphin
+        cp build/uploads/Brawlback_Dolphin-x86_64.AppImage build/package/Dolphin/Dolphin.AppImage
+        mkdir -p build/package/Dolphin/User
+        cp -a Data/user/. build/package/Dolphin/User/
+        chmod 755 build/package/Dolphin/Dolphin.AppImage
+        (cd build/package && cmake -E tar cf "../uploads/$archive" --format=zip Dolphin)
+        (cd build/uploads && cmake -E sha256sum "$archive" > "$archive.sha256")
+
+    - name: Upload Dolphin ZIP
+      uses: actions/upload-artifact@v4
+      with:
+        name: Brawlback-Dolphin-Linux-x86_64
+        path: |
+          build/uploads/Brawlback-Dolphin-Linux-x86_64.zip
+          build/uploads/Brawlback-Dolphin-Linux-x86_64.zip.sha256
+        compression-level: 0
+        if-no-files-found: error
+
+  publish:
+    name: Publish nightly
+    needs: [build_windows_x86_64, build_macos, build_appimage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: dolphin-release-nightly
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_SHA: ${{ github.sha }}
+    steps:
+    - name: Checkout built commit
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 0
+    - name: Download platform ZIPs
+      uses: actions/download-artifact@v4
+      with:
+        pattern: Brawlback-Dolphin-*-x86_64
+        path: release
+        merge-multiple: true
+    - name: Publish nightly release
+      run: |
+        TAG="nightly-$(date -u +%Y-%m-%d)-${BUILD_SHA:0:7}"
+        git log -1 --format=%B "$BUILD_SHA" > release-notes.md
+        flags=(--title "$TAG" --notes-file release-notes.md --prerelease --latest=false)
+
+        if prerelease=$(gh release view "$TAG" --json isPrerelease --jq .isPrerelease); then
+          if [[ "$prerelease" == false ]]; then
+            echo "$TAG has already been promoted to stable."
+            exit 0
+          fi
+          gh release upload "$TAG" release/*.zip release/*.zip.sha256 --clobber
+          gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
+        else
+          gh release create "$TAG" release/*.zip release/*.zip.sha256 --target "$BUILD_SHA" "${flags[@]}"
+        fi

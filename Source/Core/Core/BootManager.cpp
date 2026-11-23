@@ -52,7 +52,7 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
   if (!boot)
     return false;
 
-  Pad::SetReplayBootInputEnabled(boot->boot_session_data.IsProjectPlusReplay());
+  Pad::SetReplayBootInputEnabled(!boot->boot_session_data.GetBrawlReplayPath().empty());
 
   SConfig& StartUp = SConfig::GetInstance();
 
@@ -166,7 +166,7 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
 
   ConfigLoaders::TransferSYSCONFControlToGuest();
 
-  // Project+ replay playback starts from a DOL, before the boot metadata identifies the title as
+  // Brawl replay playback starts from a DOL, before the boot metadata identifies the title as
   // Wii software. Initialize its temporary NAND here so IOS cannot later lose the replay payload.
   if (system.IsWii() || !boot->boot_session_data.GetBrawlReplayPath().empty())
   {

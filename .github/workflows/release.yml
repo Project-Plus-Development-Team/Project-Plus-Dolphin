@@ -1,0 +1,79 @@
+name: Publish Brawlback Dolphin Release
+
+on:
+  release:
+    types: [released]
+
+jobs:
+  publish:
+    name: Upload Dolphin packages
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: dolphin-stable-${{ github.event.release.id }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Find the successful build of the tagged commit
+        id: build
+        run: |
+          while true; do
+            run=$(gh run list --repo "$GH_REPO" --workflow ci.yml --event push --branch master \
+              --commit "$GITHUB_SHA" --limit 1 --json databaseId,status,conclusion \
+              --jq '.[] | [.databaseId, .status, .conclusion] | @tsv')
+            read -r id status conclusion <<< "$run"
+            if [[ "$status" == completed ]]; then
+              if [[ "$conclusion" != success ]]; then
+                echo "Build $id ended with $conclusion. Rerun the build before retrying this release." >&2
+                exit 1
+              fi
+              echo "id=$id" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            if [[ -z "$id" && $SECONDS -ge 300 ]]; then
+              echo "No master push build found for $GITHUB_SHA." >&2
+              exit 1
+            fi
+            echo "Waiting for the master build of $GITHUB_SHA."
+            sleep 30
+          done
+
+      - name: Download platform packages
+        env:
+          RUN_ID: ${{ steps.build.outputs.id }}
+        run: |
+          gh run download "$RUN_ID" --repo "$GH_REPO" --dir packages \
+            --name Brawlback-Dolphin-Windows-x86_64 \
+            --name Brawlback-Dolphin-macOS-x86_64 \
+            --name Brawlback-Dolphin-Linux-x86_64
+
+      - name: Verify checksums and attach packages to the release
+        working-directory: packages
+        run: |
+          assets=$(gh release view --repo "$GH_REPO" --json assets -- "$RELEASE_TAG")
+          upload=()
+          for platform in Windows macOS Linux; do
+            package="Brawlback-Dolphin-${platform}-x86_64"
+            archive="$package.zip"
+            (cd "$package" && test -s "$archive" && sha256sum "$archive" | diff --strip-trailing-cr "$archive.sha256" -)
+            for file in "$package/$archive" "$package/$archive.sha256"; do
+              read -r digest _ < <(sha256sum "$file")
+              if ! jq -e --arg name "${file##*/}" --arg digest "sha256:$digest" \
+                'any(.assets[]; .name == $name and .digest == $digest)' <<< "$assets" > /dev/null; then
+                upload+=("$file")
+              fi
+            done
+          done
+          if (( ${#upload[@]} )); then
+            gh release upload --repo "$GH_REPO" --clobber -- "$RELEASE_TAG" "${upload[@]}"
+          fi

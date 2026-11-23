@@ -17,7 +17,7 @@
 
 AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
 {
-  setWindowTitle(tr("About Project+ Dolphin"));
+  setWindowTitle(tr("About Brawlback Dolphin"));
 
   QString branch_str = QString::fromStdString(Common::GetScmBranchStr());
   const int commits_ahead = Common::GetScmCommitsAheadMaster();
@@ -39,7 +39,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
 
   const QString text =
       QStringLiteral(R"(
-<p style='font-size:34pt; font-weight:400;'>Project+ Dolphin</p>
+<p style='font-size:34pt; font-weight:400;'>Brawlback Dolphin</p>
 
 <p style='font-size:18pt;'>%VERSION_STRING%</p>
 
@@ -51,7 +51,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
 </p>
 
 <p>
-Built on Dolphin 2609. %CHECK_FOR_UPDATES%: <a href='https://projectplusgame.com'>projectplusgame.com.</a>
+Built on Dolphin 2609. %CHECK_FOR_UPDATES%: <a href='https://brawlback.gg/'>brawlback.gg/.</a>
 </p>
 
 <p>
@@ -63,7 +63,7 @@ Built on Dolphin 2609. %CHECK_FOR_UPDATES%: <a href='https://projectplusgame.com
 </p>
 
 <p>
-<a href='https://github.com/Project-Plus-Development-Team/Project-Plus-Dolphin/blob/master/COPYING'>License</a> |
+<a href='https://github.com/Brawlback-Team/Brawlback-Dolphin/blob/master/COPYING'>License</a> |
 <a href='https://github.com/dolphin-emu/dolphin/graphs/contributors'>Dolphin Authors</a> |
 <a href='https://discord.gg/vdssRDg'>Setup Support</a>
 )")
