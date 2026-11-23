@@ -185,10 +185,22 @@ void Gfx::OnConfigChanged(u32 bits)
 void Gfx::CheckForSwapChainChanges()
 {
   const bool surface_changed = g_presenter->SurfaceChangedTestAndClear();
-  const bool surface_resized =
-      g_presenter->SurfaceResizedTestAndClear() || m_swap_chain->CheckForFullscreenChange();
-  if (!surface_changed && !surface_resized)
+  const bool surface_resized = g_presenter->SurfaceResizedTestAndClear();
+  const bool fullscreen_changed = m_swap_chain->CheckForFullscreenChange();
+  if (!surface_changed && !surface_resized && !fullscreen_changed)
     return;
+
+  INFO_LOG_FMT(VIDEO,
+               "D3D11 swap-chain transition: surface_changed={}, resized={}, fullscreen_changed={}, "
+               "before={}x{}",
+               surface_changed, surface_resized, fullscreen_changed, m_swap_chain->GetWidth(),
+               m_swap_chain->GetHeight());
+
+  // ResizeBuffers requires every reference to the old backbuffer to be released. Clear both the
+  // D3D state cache and AbstractGfx's raw pointer before recreating the swap chain.
+  D3D::stateman->UnsetFramebuffer();
+  m_current_framebuffer = nullptr;
+  WaitForGPUIdle();
 
   if (surface_changed)
   {
@@ -200,6 +212,8 @@ void Gfx::CheckForSwapChainChanges()
   }
 
   g_presenter->SetBackbuffer(m_swap_chain->GetWidth(), m_swap_chain->GetHeight());
+  INFO_LOG_FMT(VIDEO, "D3D11 swap-chain transition complete: {}x{}",
+               m_swap_chain->GetWidth(), m_swap_chain->GetHeight());
 }
 
 void Gfx::SetFramebuffer(AbstractFramebuffer* framebuffer)
@@ -267,7 +281,12 @@ void Gfx::WaitForGPUIdle()
 void Gfx::SetFullscreen(bool enable_fullscreen)
 {
   if (m_swap_chain)
+  {
     m_swap_chain->SetFullscreen(enable_fullscreen);
+    // Finish the mode change while emulation is paused instead of deferring the swap-chain resize
+    // until the next emulated frame.
+    CheckForSwapChainChanges();
+  }
 }
 
 bool Gfx::IsFullscreen() const

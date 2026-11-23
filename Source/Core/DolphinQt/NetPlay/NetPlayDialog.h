@@ -7,9 +7,9 @@
 #include <memory>
 #include <string>
 
+#include <QCheckBox>
 #include <QDialog>
 #include <QMenuBar>
-#include <QCheckBox>
 
 #include "Common/Lazy.h"
 #include "Core/NetPlayClient.h"
@@ -44,7 +44,8 @@ public:
                          StartGameCallback start_game_callback, QWidget* parent = nullptr);
   ~NetPlayDialog() override;
 
-  void show(std::string nickname, bool use_traversal);
+  void show(std::string nickname, bool use_traversal, bool visible = true);
+  bool SetManagedGamePath(const std::string& path);
   void reject() override;
 
   // NetPlayUI methods
@@ -104,7 +105,10 @@ public:
   void SetHostWiiSyncData(std::vector<u64> titles, std::string redirect_folder) override;
 
 signals:
+  void PowerButtonReceived();
+
   void Stop();
+  void ConnectionFailed(const QString& message);
 
 private:
   void CreateChatLayout();
@@ -150,6 +154,9 @@ private:
   QSpinBox* m_minimum_buffer_size_box;
   QLabel* m_player_buffer_label;
   QSpinBox* m_player_buffer_size_box;
+  QPushButton* m_auto_delay_button;
+  QLabel* m_frame_boundary_label;
+  QComboBox* m_frame_boundary_combo;
 
   QActionGroup* m_savedata_style_group;
   QAction* m_savedata_none_action;
@@ -177,6 +184,7 @@ private:
   PadMappingDialog* m_pad_mapping;
   NetPlay::SyncIdentifier m_current_game_identifier;
   std::string m_current_game_name;
+  std::shared_ptr<const UICommon::GameFile> m_managed_game;
   Common::Lazy<std::string> m_external_ip_address;
   std::string m_nickname;
   const GameListModel& m_game_list_model;

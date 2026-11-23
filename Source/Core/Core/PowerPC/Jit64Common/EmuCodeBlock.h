@@ -57,11 +57,19 @@ public:
 
   Gen::FixupBranch CheckIfSafeAddress(const Gen::OpArg& reg_value, Gen::X64Reg reg_addr,
                                       BitSet32 registers_in_use);
+  // Marks the guest page of reg_addr + offset dirty for rollback (Core/Rollback/DirtyBitmap.h).
+  // Every guest RAM store the JIT emits must call this.
+  void EmitJITDirtyBitmapUpdate(Gen::X64Reg reg_addr, s32 offset, u32 size = 1,
+                                BitSet32 registers_to_preserve = {});
+  // Constant addresses need no runtime page calculation or register save/restore.
+  void EmitJITDirtyBitmapUpdate(u32 address, u32 size, Gen::X64Reg value_reg);
   // these return the address of the MOV, for backpatching
   void UnsafeWriteRegToReg(Gen::OpArg reg_value, Gen::X64Reg reg_addr, int accessSize,
-                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr);
+                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr,
+                           BitSet32 registers_in_use = {});
   void UnsafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize,
-                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr);
+                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr,
+                           BitSet32 registers_in_use = {});
 
   bool UnsafeLoadToReg(Gen::X64Reg reg_value, Gen::OpArg opAddress, int accessSize, s32 offset,
                        bool signExtend, Gen::MovInfo* info = nullptr);
@@ -88,7 +96,8 @@ public:
   void SafeLoadToReg(Gen::X64Reg reg_value, const Gen::OpArg& opAddress, int accessSize, s32 offset,
                      BitSet32 registersInUse, bool signExtend, int flags = 0);
   void SafeLoadToRegImmediate(Gen::X64Reg reg_value, u32 address, int accessSize,
-                              BitSet32 registersInUse, bool signExtend);
+                              BitSet32 registersInUse, bool signExtend,
+                              bool force_slow_access = false);
 
   // Clobbers RSCRATCH or reg_addr depending on the relevant flag.  Preserves
   // reg_value if the load fails and js.memcheck is enabled.

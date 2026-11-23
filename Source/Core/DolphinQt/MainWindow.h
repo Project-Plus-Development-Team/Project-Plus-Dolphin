@@ -85,7 +85,7 @@ class MainWindow final : public QMainWindow
 
 public:
   explicit MainWindow(Core::System& system, std::unique_ptr<BootParameters> boot_parameters,
-                      const std::string& movie_path);
+                      const std::string& movie_path, const std::string& brawlback_ticket_path);
   ~MainWindow() override;
 
   WindowSystemInfo GetWindowSystemInfo() const;
@@ -108,6 +108,7 @@ private:
 
   // May ask for confirmation. Returns whether or not it actually stopped.
   bool RequestStop();
+  void ForceManagedProcessExit(bool notify_peers);
   void ForceStop();
   void Reset();
   void FrameAdvance();
@@ -164,6 +165,11 @@ private:
   void StartGame(const std::vector<std::string>& paths,
                  std::unique_ptr<BootSessionData> boot_session_data = nullptr);
   void StartGame(std::unique_ptr<BootParameters>&& parameters);
+  void BootGame(std::unique_ptr<BootParameters>&& parameters);
+  void ConnectFullscreenBootSignals();
+  void OnFullscreenBootStateChanged(bool fullscreen);
+  void OnFullscreenBootSizeChanged(int width, int height);
+  void TryCompleteFullscreenBoot();
   void ShowRenderWidget();
   void HideRenderWidget(bool reinit = true, bool is_exit = false);
 
@@ -202,6 +208,11 @@ private:
   bool NetPlayJoin();
   bool NetPlayHost(const UICommon::GameFile& game);
   void NetPlayQuit();
+  void StartManagedNetPlay();
+  void TryStartManagedNetplayReplay();
+  void PollManagedNetPlayReady();
+  void ReportManagedStatus(const std::string& state, const std::string& reason = {});
+  void FailManagedSession(const std::string& reason);
 
   void OnBootGameCubeIPL(DiscIO::Region region);
   void OnImportNANDBackup();
@@ -255,10 +266,81 @@ private:
   bool m_stop_confirm_showing = false;
   bool m_stop_requested = false;
   bool m_exit_requested = false;
-  bool m_fullscreen_requested = false;
   bool m_is_screensaver_inhibited = false;
   u32 m_state_slot = 1;
   std::unique_ptr<BootParameters> m_pending_boot;
+  std::unique_ptr<BootParameters> m_pending_fullscreen_boot;
+  bool m_fullscreen_boot_state_observed = false;
+  bool m_fullscreen_boot_size_observed = false;
+  bool m_fullscreen_boot_completion_scheduled = false;
+  int m_fullscreen_boot_width = 0;
+  int m_fullscreen_boot_height = 0;
+
+  struct ManagedSession
+  {
+    std::string ticket_path;
+    std::string match_id;
+    std::string player_id;
+    std::string display_name;
+    std::string rendezvous_address;
+    std::string rendezvous_token;
+    std::string session_fingerprint;
+    std::string game;
+    std::string brawl_iso_path;
+    std::string project_plus_sd_path;
+    std::string sd_card_path;
+    std::string game_path;
+    std::string game_id;
+    u16 game_revision = 0;
+    u8 game_platform = 2;
+    std::string status_path;
+    std::string replay_output_path;
+    std::string replay_input_path;
+    int seat = 0;
+    int player_count = 0;
+    std::vector<std::string> player_ids;
+    std::vector<std::string> player_names;
+    std::vector<u8> controller_types;
+    std::vector<std::string> controller_tags;
+    std::vector<std::string> controller_profiles;
+    bool test_solo = false;
+    bool stress_test = false;
+    bool simulate_remote_p2 = false;
+    bool enable_random_inputs = false;
+    bool disable_project_plus_music = false;
+    u32 aspect_ratio = 5;
+    std::string video_backend = "D3D";
+    u32 internal_resolution = 1;
+    bool native_stress = false;
+    u32 stress_interval = 1;
+    std::optional<u32> rollback_window_override;
+    u32 frame_boundary = 5;
+    std::string gecko_codes_path;
+    std::string wii_save_data_bin_path;
+    bool full_scan_benchmark = false;
+    bool full_scan_keep_tracking = false;
+    bool parallel_dirty_compare = true;
+    bool tracked_bitmap_clear = true;
+    std::optional<u32> input_delay_override;
+    u32 input_delay_reduction = 2;
+    std::string input_delay_mode = "safe";
+    bool compare_confirmed_ram = false;
+    bool remote_ram_match = false;
+    bool compare_confirmed_video = false;
+    bool stop_ram_compare_on_mismatch = false;
+    bool deep_logging = false;
+    bool enable_netplay_replays = false;
+    bool netplay_replay_recording_started = false;
+    bool coarse_fifo_timing = false;
+    bool late_vi_guard = true;
+    bool latency_sampling_started = false;
+    u32 ready_poll_count = 0;
+    bool start_requested = false;
+    bool started_reported = false;
+    bool failure_reported = false;
+    u64 status_sequence = 0;
+  };
+  std::optional<ManagedSession> m_managed_session;
 
   SettingsWindow* m_settings_window = nullptr;
   // m_fifo_window doesn't set MainWindow as its parent so that the fifo can be focused without

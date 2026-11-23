@@ -84,6 +84,31 @@ std::unique_ptr<optparse::OptionParser> CreateParser(ParserOptions options)
 
   parser->add_option("-u", "--user").action("store").help("User folder path");
   parser->add_option("-m", "--movie").action("store").help("Play a movie file");
+  parser->add_option("--brawlback-ticket")
+      .action("store")
+      .metavar("<file>")
+      .type("string")
+      .help("Start a managed Brawlback matchmaking session");
+  parser->add_option("--validate-brawlback-ticket")
+      .action("store")
+      .metavar("<file>")
+      .type("string")
+      .help("Validate a managed Brawlback launch ticket and exit");
+  parser->add_option("--brawlback-game-list")
+      .action("store")
+      .metavar("<file>")
+      .type("string")
+      .help("Refresh Dolphin's game list, export it as JSON, and exit");
+  parser->add_option("--brawlback-game-path")
+      .action("append")
+      .metavar("<directory>")
+      .type("string")
+      .help("Include an additional directory in a Brawlback game-list refresh");
+  parser->add_option("--brawlback-game-file")
+      .action("append")
+      .metavar("<file>")
+      .type("string")
+      .help("Include a specific game in a Brawlback game-list refresh");
   parser->add_option("-e", "--exec")
       .action("append")
       .metavar("<file>")

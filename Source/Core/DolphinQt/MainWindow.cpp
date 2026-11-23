@@ -4,6 +4,7 @@
 #include "DolphinQt/MainWindow.h"
 
 #include <QApplication>
+#include <QByteArray>
 #include <QCloseEvent>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -13,19 +14,21 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QIcon>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QStyleHints>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
-#include <QMessageBox>
 #include <QByteArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QVersionNumber>
 
 #include <fmt/format.h>
+#include <picojson.h>
 
 #include <future>
 #include <optional>
@@ -42,21 +45,24 @@
 #include <qpa/qplatformnativeinterface.h>
 #endif
 
+#include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
-#include "Common/ScopeGuard.h"
-#include "Common/Version.h"
-#include "Common/WindowSystemInfo.h"
 #include "Common/HttpRequest.h"
-#include "Common/scmrev.h"
+#include "Common/JsonUtil.h"
+#include "Common/Logging/Log.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
+#include "Common/Version.h"
+#include "Common/WindowSystemInfo.h"
+#include "Common/scmrev.h"
 
 #include "Core/AchievementManager.h"
 #include "Core/Boot/Boot.h"
 #include "Core/BootManager.h"
 #include "Core/CommonTitles.h"
 #include "Core/Config/AchievementSettings.h"
+#include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/NetplaySettings.h"
 #include "Core/Config/UISettings.h"
@@ -68,14 +74,19 @@
 #include "Core/HW/GCKeyboard.h"
 #include "Core/HW/GCPad.h"
 #include "Core/HW/ProcessorInterface.h"
+#include "Core/HW/SI/SI.h"
 #include "Core/HW/SI/SI_Device.h"
+#include "Core/HW/WiiSave.h"
 #include "Core/HW/Wiimote.h"
 #include "Core/HotkeyManager.h"
+#include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/USB/Bluetooth/BTEmu.h"
+#include "Core/ManagedLaunch/ManagedLaunchSchema.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayClient.h"
 #include "Core/NetPlayProto.h"
 #include "Core/NetPlayServer.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "Core/WiiUtils.h"
@@ -117,8 +128,6 @@
 #include "DolphinQt/NetPlay/NetPlayBrowser.h"
 #include "DolphinQt/NetPlay/NetPlayDialog.h"
 #include "DolphinQt/NetPlay/NetPlaySetupDialog.h"
-#include "DolphinQt/ProjectPlus/InstallUpdateDialog.h"
-#include "DolphinQt/ProjectPlus/UpdateDialog.h"
 #include "DolphinQt/QtUtils/DolphinFileDialog.h"
 #include "DolphinQt/QtUtils/FileOpenEventFilter.h"
 #include "DolphinQt/QtUtils/ModalMessageBox.h"
@@ -133,6 +142,8 @@
 #include "DolphinQt/SearchBar.h"
 #include "DolphinQt/Settings.h"
 #include "DolphinQt/SkylanderPortal/SkylanderPortalWindow.h"
+#include "DolphinQt/ProjectPlus/InstallUpdateDialog.h"
+#include "DolphinQt/ProjectPlus/UpdateDialog.h"
 #include "DolphinQt/TAS/GBATASInputWindow.h"
 #include "DolphinQt/TAS/GCTASInputWindow.h"
 #include "DolphinQt/TAS/WiiTASInputWindow.h"
@@ -171,6 +182,13 @@ static void InstallSignalHandler()
   sigaction(SIGTERM, &sa, nullptr);
 }
 #endif
+
+static void SetManagedDefaultIso(const std::string& path)
+{
+  Config::SetBase(Config::MAIN_DEFAULT_ISO, path);
+  Config::SetCurrent(Config::MAIN_DEFAULT_ISO, path);
+  Config::Save();
+}
 
 static WindowSystemType GetWindowSystemType()
 {
@@ -228,7 +246,7 @@ static std::vector<std::string> StringListToStdVector(const QStringList& list)
 }
 
 MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boot_parameters,
-                       const std::string& movie_path)
+                       const std::string& movie_path, const std::string& brawlback_ticket_path)
     : QMainWindow(nullptr), m_system(system)
 {
   setWindowTitle(QString::fromStdString(Common::GetScmRevStr()));
@@ -279,6 +297,13 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
   CheckForUpdatesAuto();
   CheckForModUpdate();
 #endif  // SHOW_UPDATER
+  if (!brawlback_ticket_path.empty())
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Managed launch requested: ticket='{}'", brawlback_ticket_path);
+    m_managed_session.emplace();
+    m_managed_session->ticket_path = brawlback_ticket_path;
+    QTimer::singleShot(0, this, &MainWindow::StartManagedNetPlay);
+  }
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   AchievementManager::GetInstance().Init(reinterpret_cast<void*>(winId()));
@@ -385,6 +410,8 @@ MainWindow::~MainWindow()
 
   settings.setValue(QStringLiteral("renderwidget/geometry"), m_render_widget_geometry);
 
+  Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_FILE, "");
+  Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_PROJECT_PLUS, false);
   Config::Save();
 }
 
@@ -438,10 +465,17 @@ void MainWindow::InitCoreCallbacks()
     if (state == Core::State::Uninitialized)
       OnStopComplete();
 
-    if (state == Core::State::Running && m_fullscreen_requested)
+    if (state == Core::State::Running && m_managed_session && !m_managed_session->started_reported)
     {
-      FullScreen();
-      m_fullscreen_requested = false;
+      m_managed_session->started_reported = true;
+      ReportManagedStatus("started");
+    }
+
+    if (state == Core::State::Running && m_managed_session &&
+        m_managed_session->enable_netplay_replays &&
+        !m_managed_session->netplay_replay_recording_started)
+    {
+      QTimer::singleShot(0, this, &MainWindow::TryStartManagedNetplayReplay);
     }
   });
   installEventFilter(this);
@@ -643,7 +677,12 @@ void MainWindow::ConnectHotkeys()
           &MainWindow::OnRequestGolfControl);
   connect(m_hotkey_scheduler, &HotkeyScheduler::RefreshGameListHotkey, this,
           &MainWindow::RefreshGameList);
-  connect(m_hotkey_scheduler, &HotkeyScheduler::StopHotkey, this, &MainWindow::RequestStop);
+  connect(m_hotkey_scheduler, &HotkeyScheduler::StopHotkey, this, [this] {
+    if (m_managed_session)
+      ForceManagedProcessExit(true);
+    else
+      RequestStop();
+  });
   connect(m_hotkey_scheduler, &HotkeyScheduler::ResetHotkey, this, &MainWindow::Reset);
   connect(m_hotkey_scheduler, &HotkeyScheduler::ScreenShotHotkey, this, &MainWindow::ScreenShot);
   connect(m_hotkey_scheduler, &HotkeyScheduler::FullScreenHotkey, this, &MainWindow::FullScreen);
@@ -718,11 +757,12 @@ void MainWindow::ConnectToolBar()
   connect(m_tool_bar, &ToolBar::StopPressed, this, &MainWindow::RequestStop);
   connect(m_tool_bar, &ToolBar::FullScreenPressed, this, &MainWindow::FullScreen);
   connect(m_tool_bar, &ToolBar::ScreenShotPressed, this, &MainWindow::ScreenShot);
-  connect(m_tool_bar, &ToolBar::NetPlaySetupDialogPressed, this, &MainWindow::ShowNetPlaySetupDialog);
+  connect(m_tool_bar, &ToolBar::NetPlaySetupDialogPressed, this,
+          &MainWindow::ShowNetPlaySetupDialog);
   connect(m_tool_bar, &ToolBar::SettingsPressed, this, &MainWindow::ShowSettingsWindow);
   connect(m_tool_bar, &ToolBar::ControllersPressed, this, &MainWindow::ShowControllersWindow);
   connect(m_tool_bar, &ToolBar::GraphicsPressed, this, &MainWindow::ShowGraphicsWindow);
-  #ifdef SHOW_UPDATER
+#ifdef SHOW_UPDATER
   connect(m_tool_bar, &ToolBar::InstallUpdateManuallyPressed, this, &MainWindow::ShowUpdateDialog);
 #endif  // SHOW_UPDATER
 
@@ -753,6 +793,91 @@ void MainWindow::ConnectRenderWidget()
   connect(m_render_widget, &RenderWidget::FocusChanged, this, [this](bool focus) {
     if (m_render_widget->isFullScreen())
       SetFullScreenResolution(focus);
+  });
+  ConnectFullscreenBootSignals();
+}
+
+void MainWindow::ConnectFullscreenBootSignals()
+{
+  connect(m_render_widget, &RenderWidget::StateChanged, this,
+          &MainWindow::OnFullscreenBootStateChanged);
+  connect(m_render_widget, &RenderWidget::SizeChanged, this,
+          &MainWindow::OnFullscreenBootSizeChanged);
+}
+
+void MainWindow::OnFullscreenBootStateChanged(bool fullscreen)
+{
+  if (!m_pending_fullscreen_boot)
+    return;
+
+  INFO_LOG_FMT(VIDEO, "Fullscreen boot: Qt state changed (fullscreen={}, widget={}x{}, dpr={:.3f})",
+               fullscreen, m_render_widget->width(), m_render_widget->height(),
+               m_render_widget->devicePixelRatioF());
+  m_fullscreen_boot_state_observed = fullscreen;
+  TryCompleteFullscreenBoot();
+}
+
+void MainWindow::OnFullscreenBootSizeChanged(int width, int height)
+{
+  if (!m_pending_fullscreen_boot)
+    return;
+
+  INFO_LOG_FMT(VIDEO, "Fullscreen boot: Qt surface size changed to {}x{}", width, height);
+  if (width <= 0 || height <= 0)
+  {
+    INFO_LOG_FMT(VIDEO,
+                 "Fullscreen boot: ignoring transient zero-sized surface; last valid size={}x{}",
+                 m_fullscreen_boot_width, m_fullscreen_boot_height);
+    return;
+  }
+
+  m_fullscreen_boot_width = width;
+  m_fullscreen_boot_height = height;
+  m_fullscreen_boot_size_observed = true;
+  TryCompleteFullscreenBoot();
+}
+
+void MainWindow::TryCompleteFullscreenBoot()
+{
+  if (!m_pending_fullscreen_boot || !m_fullscreen_boot_state_observed ||
+      !m_fullscreen_boot_size_observed || m_fullscreen_boot_completion_scheduled)
+  {
+    return;
+  }
+
+  // WindowStateChange and Resize are delivered separately. Defer the boot by one event-loop turn
+  // after observing both so the native window handle exposes the final fullscreen geometry before
+  // the graphics backend creates its surface and swap chain.
+  m_fullscreen_boot_completion_scheduled = true;
+  QTimer::singleShot(0, this, [this] {
+    m_fullscreen_boot_completion_scheduled = false;
+    if (!m_pending_fullscreen_boot)
+      return;
+
+    if (!m_render_widget->isFullScreen() || !m_fullscreen_boot_state_observed ||
+        !m_fullscreen_boot_size_observed)
+    {
+      INFO_LOG_FMT(VIDEO,
+                   "Fullscreen boot: waiting for stable state (fullscreen={}, state_seen={}, "
+                   "size_seen={})",
+                   m_render_widget->isFullScreen(), m_fullscreen_boot_state_observed,
+                   m_fullscreen_boot_size_observed);
+      return;
+    }
+
+    const qreal dpr = m_render_widget->devicePixelRatioF();
+    const int current_width = qRound(m_render_widget->width() * dpr);
+    const int current_height = qRound(m_render_widget->height() * dpr);
+    INFO_LOG_FMT(VIDEO,
+                 "Fullscreen boot: window settled at {}x{} (observed surface {}x{}, dpr={:.3f}); "
+                 "initializing backend {}",
+                 current_width, current_height, m_fullscreen_boot_width, m_fullscreen_boot_height,
+                 dpr, Config::Get(Config::MAIN_GFX_BACKEND));
+
+    auto parameters = std::move(m_pending_fullscreen_boot);
+    m_fullscreen_boot_state_observed = false;
+    m_fullscreen_boot_size_observed = false;
+    BootGame(std::move(parameters));
   });
 }
 
@@ -950,6 +1075,10 @@ void MainWindow::TogglePause()
 
 void MainWindow::OnStopComplete()
 {
+  NOTICE_LOG_FMT(CORE,
+                 "Shutdown lifecycle: Qt observed Core::State::Uninitialized "
+                 "(stop_requested={}, exit_requested={}, managed={})",
+                 m_stop_requested, m_exit_requested, m_managed_session.has_value());
   m_stop_requested = false;
   HideRenderWidget(!m_exit_requested, m_exit_requested);
 #ifdef USE_DISCORD_PRESENCE
@@ -981,9 +1110,28 @@ void MainWindow::OnStopComplete()
 
 bool MainWindow::RequestStop()
 {
+  NOTICE_LOG_FMT(
+      CORE,
+      "Shutdown lifecycle: MainWindow::RequestStop entered "
+      "(core_state={}, stop_requested={}, netplay={}, gekko={}, managed={}, fullscreen={})",
+      static_cast<int>(Core::GetState(m_system)), m_stop_requested, NetPlay::IsNetPlayRunning(),
+      Rollback::IsGekkoSessionActive(), m_managed_session.has_value(),
+      m_render_widget->isFullScreen());
   if (Core::IsUninitialized(m_system))
   {
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: core already uninitialized; queueing Qt completion");
     Core::QueueHostJob([this](Core::System&) { OnStopComplete(); }, true);
+    return true;
+  }
+
+  // A single close action can produce close requests for both the render widget and the main
+  // window.  Do not reinterpret that duplicate as an immediate force-stop while the guest is
+  // still flushing its Wii save data.  The first request installs a bounded fallback below.
+  if (m_stop_requested)
+  {
+    NOTICE_LOG_FMT(CORE,
+                   "Shutdown lifecycle: duplicate RequestStop ignored while graceful shutdown is "
+                   "pending");
     return true;
   }
 
@@ -1073,12 +1221,30 @@ bool MainWindow::RequestStop()
     }
   }
 
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: stopping replay/movie recording");
   OnStopRecording();
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: replay/movie recording stopped");
   // TODO: Add Debugger shutdown
 
-  if (!m_stop_requested && UICommon::TriggerSTMPowerEvent())
+  const bool may_request_graceful_shutdown = !m_stop_requested;
+  const bool stm_power_event_sent =
+      may_request_graceful_shutdown && UICommon::TriggerSTMPowerEvent();
+  NOTICE_LOG_FMT(CORE,
+                 "Shutdown lifecycle: graceful Wii shutdown decision "
+                 "(eligible={}, stm_event_sent={})",
+                 may_request_graceful_shutdown, stm_power_event_sent);
+  if (stm_power_event_sent)
   {
     m_stop_requested = true;
+
+    QTimer::singleShot(10000, this, [this] {
+      if (!m_stop_requested || Core::IsUninitialized(m_system))
+        return;
+
+      WARN_LOG_FMT(CORE, "Shutdown lifecycle: guest STM shutdown did not finish within 10 seconds; "
+                         "using safe forced-stop fallback");
+      ForceStop();
+    });
 
     // Unpause because gracefully shutting down needs the game to actually request a shutdown.
     // TODO: Do not unpause in debug mode to allow debugging until the complete shutdown.
@@ -1087,11 +1253,17 @@ bool MainWindow::RequestStop()
 
     // Tell NetPlay about the power event
     if (NetPlay::IsNetPlayRunning())
+    {
+      NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: broadcasting NetPlay power-button event");
       NetPlay::SendPowerButtonEvent();
+    }
 
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: waiting for guest STM shutdown request");
     return true;
   }
 
+  NOTICE_LOG_FMT(CORE,
+                 "Shutdown lifecycle: graceful path unavailable/already pending; forcing stop");
   ForceStop();
 #ifdef Q_OS_WIN
   // Allow windows to idle or turn off display again
@@ -1102,7 +1274,32 @@ bool MainWindow::RequestStop()
 
 void MainWindow::ForceStop()
 {
+  NOTICE_LOG_FMT(CORE,
+                 "Shutdown lifecycle: MainWindow::ForceStop calling Core::Stop "
+                 "(core_state={}, netplay={}, gekko={})",
+                 static_cast<int>(Core::GetState(m_system)), NetPlay::IsNetPlayRunning(),
+                 Rollback::IsGekkoSessionActive());
   Core::Stop(m_system);
+}
+
+void MainWindow::ForceManagedProcessExit(bool notify_peers)
+{
+  if (m_exit_requested)
+    return;
+
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: forcing managed process exit (notify_peers={})",
+                 notify_peers);
+  m_exit_requested = true;
+  m_stop_requested = true;
+
+  if (m_managed_session && !m_managed_session->failure_reported)
+    ReportManagedStatus("stopped");
+
+  if (notify_peers && NetPlay::IsNetPlayRunning())
+    NetPlay::SendPowerButtonEvent();
+
+  OnStopRecording();
+  ForceStop();
 }
 
 void MainWindow::Reset()
@@ -1245,6 +1442,35 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
   // We need the render widget before booting.
   ShowRenderWidget();
 
+  // Qt applies fullscreen and its native-window resize asynchronously. Do not create a graphics
+  // surface against the intermediate geometry: wait for both state and size notifications first.
+  if (Config::Get(Config::MAIN_FULLSCREEN) && !m_render_widget->isFullScreen())
+  {
+    INFO_LOG_FMT(VIDEO,
+                 "Fullscreen boot: requesting fullscreen before backend {} initialization "
+                 "(widget={}x{}, dpr={:.3f})",
+                 Config::Get(Config::MAIN_GFX_BACKEND), m_render_widget->width(),
+                 m_render_widget->height(), m_render_widget->devicePixelRatioF());
+    m_pending_fullscreen_boot = std::move(parameters);
+    m_fullscreen_boot_state_observed = false;
+    m_fullscreen_boot_size_observed = false;
+    m_fullscreen_boot_completion_scheduled = false;
+    FullScreen();
+    return;
+  }
+
+  BootGame(std::move(parameters));
+}
+
+void MainWindow::BootGame(std::unique_ptr<BootParameters>&& parameters)
+{
+  const qreal dpr = m_render_widget->devicePixelRatioF();
+  INFO_LOG_FMT(VIDEO,
+               "Boot surface: fullscreen={}, widget={}x{}, physical={}x{}, dpr={:.3f}, backend={}",
+               m_render_widget->isFullScreen(), m_render_widget->width(), m_render_widget->height(),
+               qRound(m_render_widget->width() * dpr), qRound(m_render_widget->height() * dpr), dpr,
+               Config::Get(Config::MAIN_GFX_BACKEND));
+
   // Boot up, show an error if it fails to load the game.
   if (!BootManager::BootCore(m_system, std::move(parameters),
                              ::GetWindowSystemInfo(m_render_widget->windowHandle())))
@@ -1258,9 +1484,6 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
   if (!NetPlay::IsNetPlayRunning())
     Discord::UpdateDiscordPresence();
 #endif
-
-  if (Config::Get(Config::MAIN_FULLSCREEN))
-    m_fullscreen_requested = true;
 }
 
 void MainWindow::SetFullScreenResolution(bool fullscreen)
@@ -1351,6 +1574,7 @@ void MainWindow::HideRenderWidget(bool reinit, bool is_exit)
       if (m_render_widget->isFullScreen())
         SetFullScreenResolution(focus);
     });
+    ConnectFullscreenBootSignals();
 
     // The controller interface will still be registered to the old render widget, if the core
     // has booted. Therefore, we should re-bind it to the main window for now. When the core
@@ -1764,6 +1988,19 @@ void MainWindow::NetPlayInit()
 #endif
 
   connect(m_netplay_dialog, &NetPlayDialog::Stop, this, &MainWindow::ForceStop);
+  connect(m_netplay_dialog, &NetPlayDialog::PowerButtonReceived, this, [this] {
+    if (m_managed_session)
+    {
+      ForceManagedProcessExit(false);
+      return;
+    }
+
+    const bool sent = UICommon::TriggerSTMPowerEvent();
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Shutdown lifecycle: queued NetPlay STM power event completed (sent={})", sent);
+  });
+  connect(m_netplay_dialog, &NetPlayDialog::ConnectionFailed, this,
+          [this](const QString& message) { FailManagedSession(message.toStdString()); });
   connect(m_netplay_dialog, &NetPlayDialog::rejected, this, &MainWindow::NetPlayQuit);
   connect(m_netplay_setup_dialog, &NetPlaySetupDialog::Join, this, &MainWindow::NetPlayJoin);
   connect(m_netplay_setup_dialog, &NetPlaySetupDialog::Host, this, &MainWindow::NetPlayHost);
@@ -1777,6 +2014,958 @@ void MainWindow::NetPlayInit()
           &MainWindow::UpdateScreenSaverInhibition);
   connect(&Settings::Instance(), &Settings::EmulationStateChanged, this,
           &MainWindow::UpdateScreenSaverInhibition);
+}
+
+void MainWindow::ReportManagedStatus(const std::string& state, const std::string& reason)
+{
+  if (!m_managed_session || m_managed_session->status_path.empty())
+  {
+    ERROR_LOG_FMT(NETPLAY,
+                  "Managed launch could not report status '{}' because no status path is set",
+                  state);
+    return;
+  }
+
+  picojson::object status;
+  status["schemaVersion"] = picojson::value(1.0);
+  status["matchId"] = picojson::value(m_managed_session->match_id);
+  status["sequence"] = picojson::value(static_cast<double>(++m_managed_session->status_sequence));
+  status["state"] = picojson::value(state);
+  status["reason"] = picojson::value(reason);
+  status["processId"] = picojson::value(static_cast<double>(QCoreApplication::applicationPid()));
+  if (state == "failed")
+    status["errorCode"] = picojson::value("managed_session_failed");
+  const std::string temporary_path = m_managed_session->status_path + ".tmp";
+  File::Delete(temporary_path);
+  const bool wrote_temporary =
+      File::WriteStringToFile(temporary_path, picojson::value(status).serialize());
+  // Readers may briefly observe no status file on Windows, but can never observe partial JSON.
+  const bool published = wrote_temporary && File::Delete(m_managed_session->status_path) &&
+                         File::Rename(temporary_path, m_managed_session->status_path);
+  if (!published)
+  {
+    ERROR_LOG_FMT(NETPLAY, "Managed launch could not write status '{}' to '{}'", state,
+                  m_managed_session->status_path);
+  }
+  else
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Managed launch status: {}{}", state,
+                   reason.empty() ? "" : fmt::format(" ({})", reason));
+  }
+}
+
+void MainWindow::FailManagedSession(const std::string& reason)
+{
+  if (!m_managed_session)
+  {
+    ERROR_LOG_FMT(NETPLAY, "Managed launch failed without active session: {}", reason);
+    return;
+  }
+  if (m_managed_session->failure_reported)
+    return;
+  ERROR_LOG_FMT(NETPLAY, "Managed launch failed: {}", reason);
+  m_managed_session->failure_reported = true;
+  ReportManagedStatus("failed", reason);
+  QTimer::singleShot(0, qApp, [] { QApplication::exit(1); });
+}
+
+void MainWindow::TryStartManagedNetplayReplay()
+{
+  if (!m_managed_session || !m_managed_session->enable_netplay_replays ||
+      m_managed_session->netplay_replay_recording_started)
+  {
+    return;
+  }
+
+  if (Core::GetState(m_system) != Core::State::Running || !Rollback::IsGekkoSessionActive())
+  {
+    QTimer::singleShot(50, this, &MainWindow::TryStartManagedNetplayReplay);
+    return;
+  }
+
+  if (!Rollback::BeginNetplayReplayRecording(m_managed_session->game))
+  {
+    ERROR_LOG_FMT(NETPLAY, "Could not start managed Netplay Replay recording");
+    return;
+  }
+
+  m_managed_session->netplay_replay_recording_started = true;
+  emit RecordingStatusChanged(true);
+  INFO_LOG_FMT(NETPLAY, "Started managed Netplay Replay recording");
+}
+
+void MainWindow::StartManagedNetPlay()
+{
+  if (!m_managed_session)
+    return;
+
+  Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_FILE, "");
+  Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_PROJECT_PLUS, false);
+
+  picojson::value root;
+  std::string parse_error;
+  const std::string ticket_path = m_managed_session->ticket_path;
+  NOTICE_LOG_FMT(NETPLAY, "Managed launch: reading ticket '{}' (exists={})", ticket_path,
+                 File::Exists(ticket_path));
+  const bool ticket_read = JsonFromFile(ticket_path, &root, &parse_error);
+  if (!ticket_read || !root.is<picojson::object>())
+  {
+    ERROR_LOG_FMT(NETPLAY, "Managed launch: ticket rejected (read={}, object={}, parse_error='{}')",
+                  ticket_read, root.is<picojson::object>(),
+                  parse_error.empty() ? "none" : parse_error);
+    QTimer::singleShot(0, qApp, [] { QApplication::exit(1); });
+    m_managed_session.reset();
+    return;
+  }
+
+  Core::ManagedLaunch::ParseResult parsed_ticket = Core::ManagedLaunch::ParseTicket(root);
+  if (!parsed_ticket)
+  {
+    ERROR_LOG_FMT(NETPLAY, "Managed launch: ticket validation failed: {}", parsed_ticket.error);
+    QTimer::singleShot(0, qApp, [] { QApplication::exit(1); });
+    m_managed_session.reset();
+    return;
+  }
+
+  NOTICE_LOG_FMT(NETPLAY, "Managed launch ticket (begin):\n{}\nManaged launch ticket (end)",
+                 Core::ManagedLaunch::FormatTicketForLog(root));
+
+  // A ticket is consumed only after the complete document has parsed and passed schema validation.
+  File::Delete(ticket_path);
+
+  const picojson::object& ticket = parsed_ticket.ticket->GetFields();
+  const auto read_string = [&ticket](const char* name) -> std::optional<std::string> {
+    const auto it = ticket.find(name);
+    if (it == ticket.end() || !it->second.is<std::string>())
+      return std::nullopt;
+    return it->second.get<std::string>();
+  };
+  const auto match_id = read_string("match_id");
+  const auto player_id = read_string("player_id");
+  const auto game = read_string("game");
+  const auto rendezvous_address = read_string("rendezvous_addr");
+  const auto rendezvous_token = read_string("rendezvous_token");
+  const auto brawl_iso_path = read_string("brawl_iso_path");
+  const auto project_plus_sd_path = read_string("project_plus_sd_path");
+  const auto custom_sd_card_path = read_string("sd_card_path");
+  const auto custom_game_path = read_string("game_path");
+  const auto custom_game_id = read_string("game_id");
+  const auto status_path = read_string("status_path");
+  const auto mode = read_string("mode");
+  const auto replay_path = read_string("replay_path");
+  const auto replay_output_path = read_string("replay_output_path");
+  const auto replay_input_path = read_string("replay_input_path");
+  const auto session_fingerprint = read_string("session_fingerprint");
+  const auto gamecube_memory_card_path = read_string("gamecube_memory_card_path");
+  const auto wii_nand_path = read_string("wii_nand_path");
+
+  const auto save_replays_it = ticket.find("save_replays");
+  const auto start_fullscreen_it = ticket.find("start_fullscreen");
+  const auto disable_project_plus_music_it = ticket.find("disable_project_plus_music");
+  const bool save_replays = save_replays_it != ticket.end() && save_replays_it->second.is<bool>() &&
+                            save_replays_it->second.get<bool>();
+  const bool start_fullscreen = start_fullscreen_it != ticket.end() &&
+                                start_fullscreen_it->second.is<bool>() &&
+                                start_fullscreen_it->second.get<bool>();
+  const bool disable_project_plus_music =
+      disable_project_plus_music_it != ticket.end() &&
+      disable_project_plus_music_it->second.is<bool>() &&
+      disable_project_plus_music_it->second.get<bool>();
+  Config::SetCurrent(Config::MAIN_SAVE_NETPLAY_REPLAYS, save_replays);
+  Config::SetCurrent(Config::MAIN_FULLSCREEN, start_fullscreen);
+  if (gamecube_memory_card_path && !gamecube_memory_card_path->empty())
+    Config::SetCurrent(Config::MAIN_MEMCARD_A_PATH, *gamecube_memory_card_path);
+  if (wii_nand_path && !wii_nand_path->empty())
+  {
+    Config::SetCurrent(Config::MAIN_FS_PATH, *wii_nand_path);
+    File::SetUserPath(D_WIIROOT_IDX, *wii_nand_path);
+  }
+
+  const auto aspect_ratio_it = ticket.find("aspect_ratio");
+  const auto video_backend = read_string("video_backend");
+  const auto internal_resolution_it = ticket.find("internal_resolution");
+  const bool has_aspect_ratio =
+      aspect_ratio_it != ticket.end() && aspect_ratio_it->second.is<double>();
+  const bool has_internal_resolution =
+      internal_resolution_it != ticket.end() && internal_resolution_it->second.is<double>();
+  const double aspect_ratio = has_aspect_ratio ?
+                                  aspect_ratio_it->second.get<double>() :
+                                  static_cast<double>(Config::Get(Config::GFX_ASPECT_RATIO));
+  const double internal_resolution = has_internal_resolution ?
+                                         internal_resolution_it->second.get<double>() :
+                                         static_cast<double>(Config::Get(Config::GFX_EFB_SCALE));
+  const std::string selected_video_backend =
+      video_backend.value_or(Config::Get(Config::MAIN_GFX_BACKEND));
+  if ((aspect_ratio_it != ticket.end() && !has_aspect_ratio) ||
+      (internal_resolution_it != ticket.end() && !has_internal_resolution))
+  {
+    FailManagedSession("The managed graphics settings are invalid");
+    return;
+  }
+
+  if (aspect_ratio < 0.0 || aspect_ratio > 5.0 || internal_resolution < 1.0 ||
+      internal_resolution > 12.0 ||
+      (selected_video_backend != "D3D" && selected_video_backend != "D3D12" &&
+       selected_video_backend != "Vulkan" && selected_video_backend != "OGL"))
+  {
+    FailManagedSession("The managed graphics settings are invalid");
+    return;
+  }
+
+  m_managed_session->aspect_ratio = static_cast<u32>(aspect_ratio);
+  m_managed_session->video_backend = selected_video_backend;
+  m_managed_session->internal_resolution = static_cast<u32>(internal_resolution);
+  Config::SetCurrent(Config::GFX_ASPECT_RATIO,
+                     static_cast<AspectMode>(m_managed_session->aspect_ratio));
+  Config::SetCurrent(Config::MAIN_GFX_BACKEND, m_managed_session->video_backend);
+  Config::SetCurrent(Config::GFX_EFB_SCALE,
+                     static_cast<int>(m_managed_session->internal_resolution));
+  NOTICE_LOG_FMT(NETPLAY,
+                 "Managed launch graphics: backend={} internal_resolution={} aspect_ratio={}",
+                 m_managed_session->video_backend, m_managed_session->internal_resolution,
+                 m_managed_session->aspect_ratio);
+
+  NOTICE_LOG_FMT(NETPLAY,
+                 "Managed launch: ticket parsed (mode='{}', game='{}', match_id={}, player_id={}, "
+                 "rendezvous_addr={}, rendezvous_token={}, status_path={}, fields={})",
+                 mode.value_or("match"), game.value_or("<missing>"), match_id.has_value(),
+                 player_id.has_value(), rendezvous_address.has_value(),
+                 rendezvous_token.has_value(), status_path.has_value(), ticket.size());
+
+  if (mode == "netplay_replay")
+  {
+    if (match_id)
+      m_managed_session->match_id = *match_id;
+    if (status_path)
+      m_managed_session->status_path = *status_path;
+    if (!match_id || !game || !status_path || !replay_path || !File::Exists(*replay_path) ||
+        !Rollback::LoadNetplayReplay(*replay_path))
+    {
+      FailManagedSession("The Netplay Replay is invalid");
+      return;
+    }
+
+    std::string launch_path;
+    std::optional<std::string> sd_card_path;
+    if (*game == "Project+" || *game == "project-plus")
+    {
+      if (!brawl_iso_path || !project_plus_sd_path || !File::Exists(*project_plus_sd_path))
+      {
+        Rollback::StopNetplayReplay();
+        FailManagedSession("The configured Project+ files are missing");
+        return;
+      }
+      SetManagedDefaultIso(*brawl_iso_path);
+      sd_card_path = *project_plus_sd_path;
+      launch_path =
+          Rollback::GetNetplayReplayGameID().rfind("RSB", 0) == 0 ?
+              *brawl_iso_path :
+              File::GetUserPath(D_USER_IDX) + "Launcher" DIR_SEP "Project+ Netplay Launcher.dol";
+    }
+    else if (*game == "Brawl" || *game == "brawl")
+    {
+      if (!brawl_iso_path)
+      {
+        Rollback::StopNetplayReplay();
+        FailManagedSession("The configured Brawl ISO is missing");
+        return;
+      }
+      launch_path = *brawl_iso_path;
+      SetManagedDefaultIso(*brawl_iso_path);
+    }
+    else if (game->rfind("dolphin:", 0) == 0 && custom_game_path && File::Exists(*custom_game_path))
+    {
+      launch_path = *custom_game_path;
+      if (custom_sd_card_path && !custom_sd_card_path->empty())
+      {
+        if (!File::Exists(*custom_sd_card_path))
+        {
+          Rollback::StopNetplayReplay();
+          FailManagedSession("The configured custom-game SD card is missing");
+          return;
+        }
+        sd_card_path = *custom_sd_card_path;
+      }
+    }
+    else
+    {
+      Rollback::StopNetplayReplay();
+      FailManagedSession("The Netplay Replay game is unavailable");
+      return;
+    }
+
+    Config::SetCurrent(Config::MAIN_WII_SD_CARD, sd_card_path.has_value());
+    Config::SetCurrent(Config::MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC, false);
+    Config::SetCurrent(Config::MAIN_ALLOW_SD_WRITES, false);
+    Config::SetCurrent(Config::MAIN_WII_SD_CARD_IMAGE_PATH, sd_card_path.value_or(""));
+    File::SetUserPath(F_WIISDCARDIMAGE_IDX, sd_card_path.value_or(""));
+    const int replay_players = Rollback::GetNetplayReplayPlayerCount();
+    const std::vector<Rollback::ControllerType> replay_controller_types =
+        Rollback::GetNetplayReplayControllerTypes();
+    for (int port = 0; port < SerialInterface::MAX_SI_CHANNELS; ++port)
+    {
+      const bool has_player = port < replay_players &&
+                              port < static_cast<int>(replay_controller_types.size());
+      const bool is_gamecube =
+          has_player && replay_controller_types[port] == Rollback::ControllerType::GameCube;
+      const bool is_wiimote =
+          has_player && replay_controller_types[port] == Rollback::ControllerType::Wiimote;
+      Config::SetCurrent(Config::GetInfoForSIDevice(port),
+                         is_gamecube ? SerialInterface::SIDEVICE_GC_CONTROLLER :
+                                       SerialInterface::SIDEVICE_NONE);
+      Config::SetCurrent(Config::GetInfoForWiimoteSource(port),
+                         is_wiimote ? WiimoteSource::Emulated : WiimoteSource::None);
+    }
+    if (!Rollback::StartNetplayReplaySession(disable_project_plus_music))
+    {
+      Rollback::StopNetplayReplay();
+      FailManagedSession("The Netplay Replay session could not be started");
+      return;
+    }
+    auto boot_session_data = std::make_unique<BootSessionData>();
+    boot_session_data->SetNetplayReplay(true);
+    boot_session_data->SetBrawlControllerProfiles(
+        Rollback::GetNetplayReplayBrawlControllerProfiles());
+    // Recreate the normal NetPlay save initialization for the selected Wii disc. Leaving this list
+    // empty makes replay playback boot from a different temporary NAND than the session that
+    // recorded it (for example, Brawl takes a different banner/save-loading path).
+    std::vector<u64> replay_wii_titles;
+    const std::string& replay_disc_path =
+        (*game == "Project+" || *game == "project-plus" || *game == "Brawl" || *game == "brawl") ?
+            *brawl_iso_path :
+            launch_path;
+    const UICommon::GameFile replay_game(replay_disc_path);
+    if (replay_game.IsValid() && replay_game.GetTitleID() != 0 &&
+        (replay_game.GetPlatform() == DiscIO::Platform::WiiDisc ||
+         replay_game.GetPlatform() == DiscIO::Platform::WiiWAD))
+    {
+      replay_wii_titles.push_back(replay_game.GetTitleID());
+      INFO_LOG_FMT(NETPLAY, "Netplay Replay: initializing Wii save for title {:016x}",
+                   replay_game.GetTitleID());
+    }
+    boot_session_data->SetWiiSyncData(nullptr, std::move(replay_wii_titles), "", [] {});
+    ReportManagedStatus("preparing");
+    StartGame(launch_path, ScanForSecondDisc::No, std::move(boot_session_data));
+    return;
+  }
+
+  if (mode == "replay")
+  {
+    if (match_id)
+      m_managed_session->match_id = *match_id;
+    if (status_path)
+      m_managed_session->status_path = *status_path;
+    if (!match_id || !game || !brawl_iso_path || !status_path || !replay_path ||
+        !File::Exists(*replay_path))
+    {
+      FailManagedSession("The replay launch ticket is incomplete");
+      return;
+    }
+
+    const UICommon::GameFile brawl_iso(*brawl_iso_path);
+    const std::string& brawl_game_id = brawl_iso.GetGameID();
+    if (!brawl_iso.IsValid() || (brawl_game_id != "RSBE01" && brawl_game_id != "RSBP01" &&
+                                 brawl_game_id != "RSBJ01" && brawl_game_id != "RSBK01"))
+    {
+      FailManagedSession("The selected Brawl ISO is invalid");
+      return;
+    }
+
+    std::string launch_path = *brawl_iso_path;
+    std::optional<std::string> sd_card_path;
+    const bool project_plus = *game == "Project+";
+    if (project_plus)
+    {
+      if (!project_plus_sd_path || !File::Exists(*project_plus_sd_path))
+      {
+        FailManagedSession("The selected Project+ SD card is missing");
+        return;
+      }
+      launch_path =
+          File::GetUserPath(D_USER_IDX) + "Launcher" DIR_SEP "Project+ Offline Launcher.dol";
+      sd_card_path = *project_plus_sd_path;
+    }
+    else if (*game != "Brawl")
+    {
+      FailManagedSession("The replay game is unsupported");
+      return;
+    }
+
+    SetManagedDefaultIso(*brawl_iso_path);
+    Config::SetCurrent(Config::MAIN_WII_SD_CARD, sd_card_path.has_value());
+    Config::SetCurrent(Config::MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC, false);
+    Config::SetCurrent(Config::MAIN_WII_SD_CARD_IMAGE_PATH, sd_card_path.value_or(""));
+    Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_FILE, *replay_path);
+    Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_PROJECT_PLUS, project_plus);
+    Config::SetCurrent(Config::NETPLAY_BRAWL_MUSIC_OFF, disable_project_plus_music);
+    File::SetUserPath(F_WIISDCARDIMAGE_IDX, sd_card_path.value_or(""));
+    // Preserve the user's controller configuration. Replay-menu navigation is layered over P1's
+    // live input by both the emulated-controller and GameCube-adapter SI devices.
+    auto boot_session_data = std::make_unique<BootSessionData>();
+    boot_session_data->SetBrawlReplay(*replay_path, project_plus);
+    ReportManagedStatus("preparing");
+    StartGame(launch_path, ScanForSecondDisc::No, std::move(boot_session_data));
+    return;
+  }
+  const auto seat_it = ticket.find("seat");
+  const auto players_it = ticket.find("players");
+  const auto game_revision_it = ticket.find("game_revision");
+  const auto game_platform_it = ticket.find("game_platform");
+  if (match_id)
+    m_managed_session->match_id = *match_id;
+  if (status_path)
+    m_managed_session->status_path = *status_path;
+  if (!match_id || !player_id || !game || !rendezvous_address || !rendezvous_token ||
+      !status_path || seat_it == ticket.end() || !seat_it->second.is<double>() ||
+      players_it == ticket.end() || !players_it->second.is<picojson::array>())
+  {
+    ERROR_LOG_FMT(
+        NETPLAY,
+        "Managed launch: incomplete matchmaking ticket (match_id={}, player_id={}, game={}, "
+        "rendezvous_addr={}, rendezvous_token={}, status_path={}, seat={}, players={})",
+        match_id.has_value(), player_id.has_value(), game.has_value(),
+        rendezvous_address.has_value(), rendezvous_token.has_value(), status_path.has_value(),
+        seat_it != ticket.end() && seat_it->second.is<double>(),
+        players_it != ticket.end() && players_it->second.is<picojson::array>());
+    FailManagedSession("The matchmaking ticket is incomplete");
+    m_managed_session.reset();
+    return;
+  }
+
+  m_managed_session->match_id = *match_id;
+  m_managed_session->player_id = *player_id;
+  m_managed_session->game = *game;
+  m_managed_session->rendezvous_address = *rendezvous_address;
+  m_managed_session->rendezvous_token = *rendezvous_token;
+  m_managed_session->session_fingerprint = session_fingerprint.value_or("");
+  m_managed_session->brawl_iso_path = brawl_iso_path.value_or("");
+  m_managed_session->project_plus_sd_path = project_plus_sd_path.value_or("");
+  m_managed_session->sd_card_path = custom_sd_card_path.value_or("");
+  m_managed_session->game_path = custom_game_path.value_or("");
+  m_managed_session->game_id = custom_game_id.value_or("");
+  if (game_revision_it != ticket.end() && game_revision_it->second.is<double>())
+    m_managed_session->game_revision = static_cast<u16>(game_revision_it->second.get<double>());
+  if (game_platform_it != ticket.end() && game_platform_it->second.is<double>())
+    m_managed_session->game_platform = static_cast<u8>(game_platform_it->second.get<double>());
+  m_managed_session->status_path = *status_path;
+  m_managed_session->replay_output_path = replay_output_path.value_or("");
+  m_managed_session->replay_input_path = replay_input_path.value_or("");
+  m_managed_session->seat = static_cast<int>(seat_it->second.get<double>());
+  m_managed_session->player_count =
+      static_cast<int>(players_it->second.get<picojson::array>().size());
+  m_managed_session->player_ids.resize(static_cast<size_t>(m_managed_session->player_count) + 1);
+  m_managed_session->player_names.resize(static_cast<size_t>(m_managed_session->player_count) + 1);
+  m_managed_session->controller_types.resize(static_cast<size_t>(m_managed_session->player_count) +
+                                                 1,
+                                             static_cast<u8>(Rollback::ControllerType::GameCube));
+  m_managed_session->controller_tags.resize(static_cast<size_t>(m_managed_session->player_count) +
+                                            1);
+  m_managed_session->controller_profiles.resize(
+      static_cast<size_t>(m_managed_session->player_count) + 1);
+  const auto test_solo_it = ticket.find("test_solo");
+  m_managed_session->test_solo = test_solo_it != ticket.end() && test_solo_it->second.is<bool>() &&
+                                 test_solo_it->second.get<bool>();
+  const auto stress_test_it = ticket.find("stress_test");
+  m_managed_session->stress_test = stress_test_it != ticket.end() &&
+                                   stress_test_it->second.is<bool>() &&
+                                   stress_test_it->second.get<bool>();
+  const auto simulate_remote_p2_it = ticket.find("simulate_remote_p2");
+  m_managed_session->simulate_remote_p2 = simulate_remote_p2_it != ticket.end() &&
+                                          simulate_remote_p2_it->second.is<bool>() &&
+                                          simulate_remote_p2_it->second.get<bool>();
+  const auto enable_random_inputs_it = ticket.find("enable_random_inputs");
+  m_managed_session->enable_random_inputs = enable_random_inputs_it != ticket.end() &&
+                                            enable_random_inputs_it->second.is<bool>() &&
+                                            enable_random_inputs_it->second.get<bool>();
+  m_managed_session->disable_project_plus_music = disable_project_plus_music;
+  const auto native_stress_it = ticket.find("native_stress");
+  m_managed_session->native_stress = native_stress_it != ticket.end() &&
+                                     native_stress_it->second.is<bool>() &&
+                                     native_stress_it->second.get<bool>();
+  const auto stress_interval_it = ticket.find("stress_interval");
+  if (stress_interval_it != ticket.end() && stress_interval_it->second.is<double>())
+  {
+    const double interval = stress_interval_it->second.get<double>();
+    if (interval >= 1.0 && interval <= 600.0)
+      m_managed_session->stress_interval = static_cast<u32>(interval);
+  }
+  const auto rollback_frames_it = ticket.find("rollback_window_override");
+  if (rollback_frames_it != ticket.end() && rollback_frames_it->second.is<double>())
+  {
+    const double frames = rollback_frames_it->second.get<double>();
+    if (frames >= 1.0 && frames <= 10.0)
+      m_managed_session->rollback_window_override = static_cast<u32>(frames);
+  }
+  const auto frame_boundary_it = ticket.find("frame_boundary");
+  if (frame_boundary_it != ticket.end() && frame_boundary_it->second.is<double>())
+  {
+    const double boundary = frame_boundary_it->second.get<double>();
+    if (boundary >= 0.0 && boundary <= 5.0)
+      m_managed_session->frame_boundary = static_cast<u32>(boundary);
+  }
+  const auto gecko_codes_path_it = ticket.find("gecko_codes_path");
+  if (gecko_codes_path_it != ticket.end() && gecko_codes_path_it->second.is<std::string>())
+    m_managed_session->gecko_codes_path = gecko_codes_path_it->second.get<std::string>();
+  const auto wii_save_data_bin_path_it = ticket.find("wii_save_data_bin_path");
+  if (wii_save_data_bin_path_it != ticket.end() &&
+      wii_save_data_bin_path_it->second.is<std::string>())
+  {
+    m_managed_session->wii_save_data_bin_path =
+        wii_save_data_bin_path_it->second.get<std::string>();
+  }
+  const auto full_scan_it = ticket.find("full_scan_benchmark");
+  m_managed_session->full_scan_benchmark = full_scan_it != ticket.end() &&
+                                           full_scan_it->second.is<bool>() &&
+                                           full_scan_it->second.get<bool>();
+  const auto full_scan_keep_tracking_it = ticket.find("full_scan_keep_tracking");
+  m_managed_session->full_scan_keep_tracking = full_scan_keep_tracking_it != ticket.end() &&
+                                               full_scan_keep_tracking_it->second.is<bool>() &&
+                                               full_scan_keep_tracking_it->second.get<bool>();
+  const auto parallel_dirty_compare_it = ticket.find("parallel_dirty_compare");
+  m_managed_session->parallel_dirty_compare = parallel_dirty_compare_it == ticket.end() ||
+                                              !parallel_dirty_compare_it->second.is<bool>() ||
+                                              parallel_dirty_compare_it->second.get<bool>();
+  const auto tracked_bitmap_clear_it = ticket.find("tracked_bitmap_clear");
+  m_managed_session->tracked_bitmap_clear = tracked_bitmap_clear_it == ticket.end() ||
+                                            !tracked_bitmap_clear_it->second.is<bool>() ||
+                                            tracked_bitmap_clear_it->second.get<bool>();
+  const auto input_delay_it = ticket.find("input_delay_override");
+  if (input_delay_it != ticket.end() && input_delay_it->second.is<double>())
+  {
+    const double input_delay = input_delay_it->second.get<double>();
+    if (input_delay >= 0.0 && input_delay <= 60.0)
+    {
+      m_managed_session->input_delay_override = static_cast<u32>(input_delay);
+      Config::SetCurrent(Config::NETPLAY_ROLLBACK_INPUT_DELAY,
+                         *m_managed_session->input_delay_override);
+    }
+  }
+  const auto input_delay_mode_it = ticket.find("input_delay_mode");
+  if (input_delay_mode_it != ticket.end() && input_delay_mode_it->second.is<std::string>())
+  {
+    const std::string& delay_mode = input_delay_mode_it->second.get<std::string>();
+    if (delay_mode == "normal")
+    {
+      m_managed_session->input_delay_mode = delay_mode;
+      m_managed_session->input_delay_reduction = 3;
+    }
+    else if (delay_mode == "aggressive")
+    {
+      m_managed_session->input_delay_mode = delay_mode;
+      m_managed_session->input_delay_reduction = 4;
+    }
+  }
+  const auto compare_ram_it = ticket.find("compare_confirmed_ram");
+  m_managed_session->compare_confirmed_ram = compare_ram_it != ticket.end() &&
+                                             compare_ram_it->second.is<bool>() &&
+                                             compare_ram_it->second.get<bool>();
+  const auto remote_ram_match_it = ticket.find("remote_ram_match");
+  m_managed_session->remote_ram_match = remote_ram_match_it != ticket.end() &&
+                                        remote_ram_match_it->second.is<bool>() &&
+                                        remote_ram_match_it->second.get<bool>();
+  const auto compare_video_it = ticket.find("compare_confirmed_video");
+  m_managed_session->compare_confirmed_video = compare_video_it != ticket.end() &&
+                                               compare_video_it->second.is<bool>() &&
+                                               compare_video_it->second.get<bool>();
+  const auto stop_ram_compare_it = ticket.find("stop_ram_compare_on_mismatch");
+  m_managed_session->stop_ram_compare_on_mismatch = stop_ram_compare_it != ticket.end() &&
+                                                    stop_ram_compare_it->second.is<bool>() &&
+                                                    stop_ram_compare_it->second.get<bool>();
+  const auto deep_logging_it = ticket.find("enable_deep_logging");
+  m_managed_session->deep_logging = deep_logging_it != ticket.end() &&
+                                    deep_logging_it->second.is<bool>() &&
+                                    deep_logging_it->second.get<bool>();
+  const auto netplay_replays_it = ticket.find("enable_netplay_replays");
+  m_managed_session->enable_netplay_replays = netplay_replays_it != ticket.end() &&
+                                              netplay_replays_it->second.is<bool>() &&
+                                              netplay_replays_it->second.get<bool>();
+  const auto coarse_fifo_it = ticket.find("coarse_fifo_timing");
+  m_managed_session->coarse_fifo_timing = coarse_fifo_it != ticket.end() &&
+                                          coarse_fifo_it->second.is<bool>() &&
+                                          coarse_fifo_it->second.get<bool>();
+  const auto late_vi_guard_it = ticket.find("late_vi_guard");
+  m_managed_session->late_vi_guard = late_vi_guard_it == ticket.end() ||
+                                     !late_vi_guard_it->second.is<bool>() ||
+                                     late_vi_guard_it->second.get<bool>();
+  if (m_managed_session->stress_test)
+  {
+    INFO_LOG_FMT(NETPLAY, "Managed launch ticket enabled rollback stress diagnostics");
+  }
+  for (const picojson::value& player_value : players_it->second.get<picojson::array>())
+  {
+    if (!player_value.is<picojson::object>())
+      continue;
+    const picojson::object& player = player_value.get<picojson::object>();
+    const auto id = player.find("player_id");
+    const auto name = player.find("display_name");
+    const auto roster_seat = player.find("seat");
+    const auto controller_type = player.find("controller_type");
+    const auto controller_tag = player.find("controller_tag");
+    const auto controller_profile = player.find("controller_profile");
+    if (id == player.end() || !id->second.is<std::string>() || roster_seat == player.end() ||
+        !roster_seat->second.is<double>())
+    {
+      continue;
+    }
+    const int parsed_seat = static_cast<int>(roster_seat->second.get<double>());
+    if (parsed_seat >= 1 && parsed_seat <= m_managed_session->player_count)
+    {
+      m_managed_session->player_ids[parsed_seat] = id->second.get<std::string>();
+      if (name != player.end() && name->second.is<std::string>())
+        m_managed_session->player_names[parsed_seat] = name->second.get<std::string>();
+      if (controller_type != player.end() && controller_type->second.is<std::string>())
+      {
+        const std::string& value = controller_type->second.get<std::string>();
+        if (value == "wiimote")
+        {
+          m_managed_session->controller_types[parsed_seat] =
+              static_cast<u8>(Rollback::ControllerType::Wiimote);
+        }
+        else if (value != "gamecube")
+        {
+          FailManagedSession("The matchmaking ticket contains an invalid controller type");
+          m_managed_session.reset();
+          return;
+        }
+      }
+      const std::string tag =
+          controller_tag != player.end() && controller_tag->second.is<std::string>() ?
+              controller_tag->second.get<std::string>() :
+              std::string{};
+      const std::string profile =
+          controller_profile != player.end() && controller_profile->second.is<std::string>() ?
+              controller_profile->second.get<std::string>() :
+              std::string{};
+      if (!Rollback::ParseBrawlControllerProfile(tag, profile))
+      {
+        FailManagedSession("The matchmaking ticket contains an invalid controller profile");
+        m_managed_session.reset();
+        return;
+      }
+      m_managed_session->controller_tags[parsed_seat] = tag;
+      m_managed_session->controller_profiles[parsed_seat] = profile;
+    }
+    if (id != player.end() && id->second.is<std::string>() &&
+        id->second.get<std::string>() == *player_id && name != player.end() &&
+        name->second.is<std::string>())
+    {
+      m_managed_session->display_name = name->second.get<std::string>();
+    }
+  }
+
+  std::string players_formatted;
+  for (size_t s = 1; s <= static_cast<size_t>(m_managed_session->player_count); ++s)
+  {
+    const std::string& p_name = m_managed_session->player_names[s].empty() ?
+                                    m_managed_session->player_ids[s] :
+                                    m_managed_session->player_names[s];
+    if (!p_name.empty())
+    {
+      if (!players_formatted.empty())
+        players_formatted += "_vs_";
+      players_formatted += p_name;
+    }
+  }
+  Config::SetCurrent(Config::MAIN_NETPLAY_REPLAY_PLAYERS, players_formatted);
+  Config::SetCurrent(Config::MAIN_NETPLAY_REPLAY_DIRECTORY, replay_output_path.value_or(""));
+
+  const bool valid_player_count =
+      m_managed_session->player_count >= 1 && m_managed_session->player_count <= 4 &&
+      m_managed_session->seat >= 1 && m_managed_session->seat <= m_managed_session->player_count;
+  const bool ticket_solo_matches_roster =
+      m_managed_session->test_solo == (m_managed_session->player_count == 1);
+  const bool complete_roster =
+      std::all_of(m_managed_session->player_ids.begin() + 1, m_managed_session->player_ids.end(),
+                  [](const std::string& id) { return !id.empty(); });
+  if (!valid_player_count || !ticket_solo_matches_roster || !complete_roster ||
+      m_managed_session->display_name.empty())
+  {
+    FailManagedSession("The matchmaking ticket contains an invalid player roster");
+    m_managed_session.reset();
+    return;
+  }
+  if ((m_managed_session->simulate_remote_p2 || m_managed_session->native_stress) &&
+      (m_managed_session->player_count != 1 || m_managed_session->seat != 1))
+  {
+    FailManagedSession("Solo rollback diagnostics require a one-player test ticket");
+    m_managed_session.reset();
+    return;
+  }
+  if (m_managed_session->native_stress &&
+      (!m_managed_session->stress_test || m_managed_session->simulate_remote_p2))
+  {
+    FailManagedSession("The native rollback stress ticket is inconsistent");
+    m_managed_session.reset();
+    return;
+  }
+  if (m_managed_session->stress_test && !m_managed_session->rollback_window_override)
+  {
+    FailManagedSession("Rollback stress requires an explicit rollback-window override");
+    m_managed_session.reset();
+    return;
+  }
+
+  std::string game_path;
+  std::optional<std::string> sd_card_path;
+  if (m_managed_session->game == "project-plus")
+  {
+    const UICommon::GameFile brawl_iso(m_managed_session->brawl_iso_path);
+    const std::string& brawl_game_id = brawl_iso.GetGameID();
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Managed launch: Project+ Brawl ISO path='{}', exists={}, valid={}, "
+                   "game_id='{}', revision={}",
+                   m_managed_session->brawl_iso_path,
+                   File::Exists(m_managed_session->brawl_iso_path), brawl_iso.IsValid(),
+                   brawl_game_id, brawl_iso.GetRevision());
+    if (!brawl_iso.IsValid() || (brawl_game_id != "RSBE01" && brawl_game_id != "RSBP01" &&
+                                 brawl_game_id != "RSBJ01" && brawl_game_id != "RSBK01"))
+    {
+      FailManagedSession("The selected Brawl ISO is invalid");
+      m_managed_session.reset();
+      return;
+    }
+    SetManagedDefaultIso(m_managed_session->brawl_iso_path);
+    Config::SetCurrent(Config::MAIN_NETPLAY_REPLAY_GAME, "Project+");
+    game_path = File::GetUserPath(D_USER_IDX) + "Launcher" DIR_SEP "Project+ Netplay Launcher.dol";
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Managed launch: Project+ launcher path='{}', exists={}; SD path='{}', "
+                   "exists={}",
+                   game_path, File::Exists(game_path), m_managed_session->project_plus_sd_path,
+                   File::Exists(m_managed_session->project_plus_sd_path));
+    if (m_managed_session->project_plus_sd_path.empty() ||
+        !File::Exists(m_managed_session->project_plus_sd_path))
+    {
+      FailManagedSession("The selected Project+ SD card is missing");
+      m_managed_session.reset();
+      return;
+    }
+    sd_card_path = m_managed_session->project_plus_sd_path;
+  }
+  else if (m_managed_session->game == "brawl")
+  {
+    const UICommon::GameFile brawl_iso(m_managed_session->brawl_iso_path);
+    const std::string& brawl_game_id = brawl_iso.GetGameID();
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Managed launch: Brawl ISO path='{}', exists={}, valid={}, game_id='{}', "
+                   "revision={}",
+                   m_managed_session->brawl_iso_path,
+                   File::Exists(m_managed_session->brawl_iso_path), brawl_iso.IsValid(),
+                   brawl_game_id, brawl_iso.GetRevision());
+    if (!brawl_iso.IsValid() || (brawl_game_id != "RSBE01" && brawl_game_id != "RSBP01" &&
+                                 brawl_game_id != "RSBJ01" && brawl_game_id != "RSBK01"))
+    {
+      FailManagedSession("The selected Brawl ISO is invalid");
+      m_managed_session.reset();
+      return;
+    }
+    SetManagedDefaultIso(m_managed_session->brawl_iso_path);
+    Config::SetCurrent(Config::MAIN_NETPLAY_REPLAY_GAME, "Brawl");
+    game_path = File::GetUserPath(D_USER_IDX) + "Launcher" DIR_SEP "vBrawl Netplay Launcher.dol";
+    if (m_managed_session->sd_card_path.empty() || !File::Exists(m_managed_session->sd_card_path))
+    {
+      FailManagedSession("The bundled vBrawl SD card is missing");
+      m_managed_session.reset();
+      return;
+    }
+    sd_card_path = m_managed_session->sd_card_path;
+  }
+  else if (m_managed_session->game.rfind("dolphin:", 0) == 0)
+  {
+    const UICommon::GameFile custom_game(m_managed_session->game_path);
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Managed launch: custom game path='{}', exists={}, valid={}, game_id='{}', "
+                   "revision={} (expected game_id='{}', revision={})",
+                   m_managed_session->game_path, File::Exists(m_managed_session->game_path),
+                   custom_game.IsValid(), custom_game.GetGameID(), custom_game.GetRevision(),
+                   m_managed_session->game_id, m_managed_session->game_revision);
+    if (!custom_game.IsValid() || custom_game.GetGameID() != m_managed_session->game_id ||
+        custom_game.GetRevision() != m_managed_session->game_revision)
+    {
+      FailManagedSession("The selected custom game does not match the lobby game ID and revision");
+      m_managed_session.reset();
+      return;
+    }
+    Config::SetCurrent(Config::MAIN_NETPLAY_REPLAY_GAME,
+                       custom_game.GetName(UICommon::GameFile::Variant::LongAndPossiblyCustom));
+    game_path = m_managed_session->game_path;
+    if (!m_managed_session->sd_card_path.empty())
+    {
+      if (!File::Exists(m_managed_session->sd_card_path))
+      {
+        FailManagedSession("The configured custom-game SD card is missing");
+        m_managed_session.reset();
+        return;
+      }
+      sd_card_path = m_managed_session->sd_card_path;
+    }
+  }
+  else
+  {
+    FailManagedSession("The selected game is unsupported");
+    m_managed_session.reset();
+    return;
+  }
+
+  const UICommon::GameFile selected_game(game_path);
+  const bool selected_game_valid = selected_game.IsValid();
+  const bool selected_game_registered =
+      selected_game_valid && m_netplay_dialog->SetManagedGamePath(game_path);
+  NOTICE_LOG_FMT(NETPLAY,
+                 "Managed launch: selected game path='{}', exists={}, valid={}, game_id='{}', "
+                 "revision={}, registered={}",
+                 game_path, File::Exists(game_path), selected_game_valid, selected_game.GetGameID(),
+                 selected_game.GetRevision(), selected_game_registered);
+  if (!selected_game_valid || !selected_game_registered)
+  {
+    const QString detail =
+        m_managed_session->game == "brawl" ?
+            tr("vBrawl Netplay Launcher.dol was not found in this Dolphin user folder.") :
+        m_managed_session->game == "project-plus" ?
+            tr("Project+ Netplay Launcher.dol was not found in this Dolphin user folder.") :
+            tr("The selected custom game could not be opened.");
+    FailManagedSession(detail.toStdString());
+    m_managed_session.reset();
+    return;
+  }
+
+  Config::SetCurrent(Config::MAIN_WII_SD_CARD, sd_card_path.has_value());
+  Config::SetCurrent(Config::MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC, false);
+  Config::SetCurrent(Config::MAIN_WII_SD_CARD_IMAGE_PATH, sd_card_path.value_or(""));
+  const bool has_managed_gecko_codes = !m_managed_session->gecko_codes_path.empty();
+  Config::SetCurrent(Config::NETPLAY_SYNC_CODES, true);
+  if (has_managed_gecko_codes)
+    Config::SetCurrent(Config::MAIN_ENABLE_CHEATS, true);
+  File::SetUserPath(F_WIISDCARDIMAGE_IDX, sd_card_path.value_or(""));
+
+  if (!m_managed_session->wii_save_data_bin_path.empty() &&
+      WiiSave::ImportForNetplay(m_managed_session->wii_save_data_bin_path,
+                                selected_game.GetTitleID()) != WiiSave::CopyResult::Success)
+  {
+    FailManagedSession("The configured Wii data.bin save is invalid or belongs to another game");
+    m_managed_session.reset();
+    return;
+  }
+
+  NOTICE_LOG_FMT(NETPLAY,
+                 "Managed launch: validation complete (game='{}', seat={}, players={}, "
+                 "sd_enabled={}, managed_gecko_codes={})",
+                 m_managed_session->game, m_managed_session->seat, m_managed_session->player_count,
+                 sd_card_path.has_value(), !m_managed_session->gecko_codes_path.empty());
+  ReportManagedStatus("connecting");
+
+  if (m_managed_session->seat == 1)
+  {
+    Settings::Instance().ResetNetPlayServer(new NetPlay::NetPlayServer(
+        0, false, m_netplay_dialog, NetPlay::NetTraversalConfig{false, {}, 0, 0},
+        NetPlay::ManagedNetPlayHostConfig{m_managed_session->match_id,
+                                         m_managed_session->player_ids,
+                                         m_managed_session->session_fingerprint}));
+    const auto server = Settings::Instance().GetNetPlayServer();
+    if (!server || !server->is_connected)
+    {
+      FailManagedSession("Could not create the game session");
+      NetPlayQuit();
+      return;
+    }
+    server->SetManagedGeckoCodesPath(m_managed_session->gecko_codes_path);
+    server->ChangeGame(selected_game.GetSyncIdentifier(),
+                       m_game_list->GetNetPlayName(selected_game));
+  }
+
+  if (!NetPlayJoin())
+  {
+    FailManagedSession("Could not connect to the other players");
+    m_managed_session.reset();
+    return;
+  }
+
+  NOTICE_LOG_FMT(NETPLAY, "Managed launch: NetPlay client joined (seat={})",
+                 m_managed_session->seat);
+  ReportManagedStatus("synchronizing");
+
+  if (m_managed_session->seat == 1)
+    QTimer::singleShot(100, this, &MainWindow::PollManagedNetPlayReady);
+}
+
+void MainWindow::PollManagedNetPlayReady()
+{
+  if (!m_managed_session || m_managed_session->seat != 1 || m_managed_session->start_requested)
+  {
+    return;
+  }
+
+  const auto client = Settings::Instance().GetNetPlayClient();
+  const auto server = Settings::Instance().GetNetPlayServer();
+  if (!client || !server)
+  {
+    ERROR_LOG_FMT(NETPLAY, "Managed launch: readiness polling lost {}{}", client ? "" : "client",
+                  !client && !server ? " and server" :
+                  !server            ? "server" :
+                                       "");
+    return;
+  }
+
+  ++m_managed_session->ready_poll_count;
+  const size_t connected_players = client->GetPlayers().size();
+  const bool all_players_have_game = client->DoAllPlayersHaveGame();
+  if (m_managed_session->ready_poll_count == 1 || m_managed_session->ready_poll_count % 50 == 0)
+  {
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Managed launch: waiting for lobby readiness (connected={}/{}, "
+                   "all_have_game={})",
+                   connected_players, m_managed_session->player_count, all_players_have_game);
+  }
+
+  if (static_cast<int>(connected_players) == m_managed_session->player_count &&
+      all_players_have_game)
+  {
+    if (!m_managed_session->latency_sampling_started)
+    {
+      // NetPlay publishes its first RTT sample once per second. Do not derive the session delay
+      // from the initial zero-valued player records.
+      m_managed_session->latency_sampling_started = true;
+      NOTICE_LOG_FMT(NETPLAY, "Managed launch: lobby ready; waiting for the first latency sample");
+      QTimer::singleShot(1250, this, &MainWindow::PollManagedNetPlayReady);
+      return;
+    }
+
+    unsigned int rollback_window = m_managed_session->rollback_window_override.value_or(5);
+    const u32 ping = client->GetPlayersMaxPing();
+    const u32 delay =
+        NetPlay::GetGekkoInputDelayForPing(ping, m_managed_session->input_delay_reduction);
+    if (!m_managed_session->stress_test)
+    {
+      // Both the selected preset and the ping are session-wide for managed matchmaking. Expand the
+      // shared prediction window only when the negotiated delay does not cover this round trip.
+      while (rollback_window < 10 &&
+             static_cast<u64>(ping) * 3 > static_cast<u64>(delay + rollback_window) * 100)
+      {
+        ++rollback_window;
+      }
+    }
+    server->AdjustMinimumPadBufferSize(rollback_window);
+    const u32 local_delay = m_managed_session->input_delay_override.value_or(delay);
+    client->AdjustPlayerPadBufferSize(local_delay);
+    if (!m_managed_session->input_delay_override)
+      server->SetManagedGekkoPing(ping);
+
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Managed session latency settings: ping={} ms, host_input_delay={}, "
+                   "input_delay_mode={}, rollback_window={}{}",
+                   ping, local_delay, m_managed_session->input_delay_mode, rollback_window,
+                   m_managed_session->input_delay_override ? " (local override)" : "");
+
+    m_managed_session->start_requested = true;
+    NOTICE_LOG_FMT(NETPLAY, "Managed launch: requesting synchronized game start");
+    if (!server->RequestStartGame())
+    {
+      FailManagedSession("The synchronized game start failed");
+      NetPlayQuit();
+    }
+    return;
+  }
+
+  QTimer::singleShot(100, this, &MainWindow::PollManagedNetPlayReady);
 }
 
 bool MainWindow::NetPlayJoin()
@@ -1799,7 +2988,8 @@ bool MainWindow::NetPlayJoin()
 
   // Settings
   const std::string traversal_choice = Config::Get(Config::NETPLAY_TRAVERSAL_CHOICE);
-  const bool is_traversal = traversal_choice == "traversal";
+  const bool is_managed = m_managed_session.has_value();
+  const bool is_traversal = !is_managed && traversal_choice == "traversal";
 
   std::string host_ip;
   u16 host_port;
@@ -1817,22 +3007,82 @@ bool MainWindow::NetPlayJoin()
 
   const std::string traversal_host = Config::Get(Config::NETPLAY_TRAVERSAL_SERVER);
   const u16 traversal_port = Config::Get(Config::NETPLAY_TRAVERSAL_PORT);
-  const std::string nickname = Config::Get(Config::NETPLAY_NICKNAME);
+  const std::string nickname =
+      is_managed ? m_managed_session->display_name : Config::Get(Config::NETPLAY_NICKNAME);
   const std::string network_mode = Config::Get(Config::NETPLAY_NETWORK_MODE);
   const bool host_input_authority = network_mode == "hostinputauthority" || network_mode == "golf";
 
   if (server)
   {
     server->SetHostInputAuthority(host_input_authority);
-    server->AdjustMinimumPadBufferSize(Config::Get(Config::NETPLAY_MINIMUM_BUFFER_SIZE));
+    server->AdjustMinimumPadBufferSize(Config::Get(Config::NETPLAY_ROLLBACK_FRAMES));
   }
 
   // Create Client
   const bool is_hosting_netplay = server != nullptr;
+  std::optional<NetPlay::ManagedNetPlayConfig> managed_config;
+  if (is_managed)
+  {
+    managed_config.emplace();
+    managed_config->game_name = m_managed_session->game;
+    managed_config->rendezvous_address = m_managed_session->rendezvous_address;
+    managed_config->match_id = m_managed_session->match_id;
+    managed_config->player_id = m_managed_session->player_id;
+    managed_config->rendezvous_token = m_managed_session->rendezvous_token;
+    managed_config->session_fingerprint = m_managed_session->session_fingerprint;
+    managed_config->seat = m_managed_session->seat;
+    managed_config->player_count = m_managed_session->player_count;
+    managed_config->coordinator = m_managed_session->seat == 1;
+    managed_config->input_delay_reduction = m_managed_session->input_delay_reduction;
+    managed_config->auto_input_delay = !m_managed_session->input_delay_override.has_value();
+    managed_config->controller_types.reserve(m_managed_session->player_count);
+    for (int seat = 1; seat <= m_managed_session->player_count; ++seat)
+    {
+      managed_config->controller_types.push_back(
+          m_managed_session->game_platform == 0 ?
+              Rollback::ControllerType::GameCube :
+              static_cast<Rollback::ControllerType>(m_managed_session->controller_types[seat]));
+    }
+    auto& rollback_options = managed_config->rollback_options;
+    rollback_options.controller_types = managed_config->controller_types;
+    rollback_options.brawl_controller_profiles.reserve(m_managed_session->player_count);
+    for (int seat = 1; seat <= m_managed_session->player_count; ++seat)
+    {
+      rollback_options.brawl_controller_profiles.push_back(*Rollback::ParseBrawlControllerProfile(
+          m_managed_session->controller_tags[seat], m_managed_session->controller_profiles[seat]));
+      if (!m_managed_session->controller_tags[seat].empty())
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Managed controller profile: P{} tag='{}' payload_bytes={}", seat,
+                       m_managed_session->controller_tags[seat],
+                       m_managed_session->controller_profiles[seat].size() / 2);
+      }
+    }
+    rollback_options.simulate_remote_p2 = m_managed_session->simulate_remote_p2;
+    rollback_options.stress_test = m_managed_session->stress_test;
+    rollback_options.enable_random_inputs = m_managed_session->enable_random_inputs;
+    rollback_options.disable_project_plus_music = m_managed_session->disable_project_plus_music;
+    rollback_options.native_stress = m_managed_session->native_stress;
+    rollback_options.stress_interval = m_managed_session->stress_interval;
+    rollback_options.compare_confirmed_ram = m_managed_session->compare_confirmed_ram;
+    rollback_options.remote_ram_match = m_managed_session->remote_ram_match;
+    rollback_options.compare_confirmed_video = m_managed_session->compare_confirmed_video;
+    rollback_options.stop_ram_compare_on_mismatch = m_managed_session->stop_ram_compare_on_mismatch;
+    rollback_options.deep_logging = m_managed_session->deep_logging;
+    rollback_options.coarse_fifo_timing = m_managed_session->coarse_fifo_timing;
+    rollback_options.late_vi_guard = m_managed_session->late_vi_guard;
+    rollback_options.frame_boundary =
+        static_cast<Rollback::FrameBoundary>(m_managed_session->frame_boundary);
+    rollback_options.tracked_bitmap_clear = m_managed_session->tracked_bitmap_clear;
+    rollback_options.full_scan_benchmark = m_managed_session->full_scan_benchmark;
+    rollback_options.full_scan_keep_tracking = m_managed_session->full_scan_keep_tracking;
+    rollback_options.parallel_dirty_compare = m_managed_session->parallel_dirty_compare;
+    rollback_options.replay_input_path = m_managed_session->replay_input_path;
+  }
   Settings::Instance().ResetNetPlayClient(new NetPlay::NetPlayClient(
       host_ip, host_port, m_netplay_dialog, nickname,
       NetPlay::NetTraversalConfig{is_hosting_netplay ? false : is_traversal, traversal_host,
-                                  traversal_port}));
+                                  traversal_port},
+      managed_config ? &*managed_config : nullptr));
 
   if (!Settings::Instance().GetNetPlayClient()->IsConnected())
   {
@@ -1840,8 +3090,17 @@ bool MainWindow::NetPlayJoin()
     return false;
   }
 
+  // Publish this client's GekkoNet input-delay setting. Managed matchmaking has already negotiated
+  // one preset for the session; legacy fixed-delay NetPlay remains independent of this value.
+  Settings::Instance().GetNetPlayClient()->AdjustPlayerPadBufferSize(
+      Config::Get(Config::NETPLAY_ROLLBACK_INPUT_DELAY));
+
+  if (is_managed && server)
+    server->SetManagedRollbackEndpoints(
+        Settings::Instance().GetNetPlayClient()->GetManagedRollbackEndpoints());
+
   m_netplay_setup_dialog->close();
-  m_netplay_dialog->show(nickname, is_traversal);
+  m_netplay_dialog->show(nickname, is_traversal, !is_managed);
 
   return true;
 }
@@ -1924,6 +3183,25 @@ bool MainWindow::eventFilter(QObject* object, QEvent* event)
 {
   if (event->type() == QEvent::Close)
   {
+    // A managed Brawlback process belongs to one match. Closing either its main window or render
+    // window means exiting that process, not asking the emulated Wii to shut down gracefully.
+    // In particular, do not leave fullscreen here: an exclusive-fullscreen surface transition can
+    // wait on the GPU thread while the graceful STM path waits on the CPU thread.
+    if (m_managed_session && !Core::IsUninitialized(m_system))
+    {
+      static_cast<QCloseEvent*>(event)->ignore();
+
+      if (!m_exit_requested)
+      {
+        NOTICE_LOG_FMT(CORE,
+                       "Shutdown lifecycle: managed window close requested; bypassing fullscreen "
+                       "and guest STM shutdown and forcing process exit");
+        ForceManagedProcessExit(true);
+      }
+
+      return true;
+    }
+
     if (RequestStop() && object == this)
       m_exit_requested = true;
 
@@ -2142,12 +3420,50 @@ void MainWindow::OnStartRecording()
 
 void MainWindow::OnStopRecording()
 {
+  NOTICE_LOG_FMT(NETPLAY,
+                 "Shutdown lifecycle: OnStopRecording entered "
+                 "(managed_npr_recording={}, npr_playback={}, dtm_recording={}, dtm_active={})",
+                 m_managed_session && m_managed_session->netplay_replay_recording_started,
+                 Rollback::IsNetplayReplayPlaying(), m_system.GetMovie().IsRecordingInput(),
+                 m_system.GetMovie().IsMovieActive());
+  if (m_managed_session && m_managed_session->netplay_replay_recording_started)
+  {
+    bool saved = false;
+    if (!m_managed_session->replay_output_path.empty())
+    {
+      const std::string directory =
+          m_managed_session->replay_output_path + DIR_SEP "Netplay" DIR_SEP;
+      if (File::CreateFullPath(directory))
+      {
+        const std::string players = Config::Get(Config::MAIN_NETPLAY_REPLAY_PLAYERS);
+        const std::string replay_path =
+            directory + m_managed_session->match_id + "-p" +
+            std::to_string(m_managed_session->seat) + (players.empty() ? "" : " " + players) +
+            ".npr";
+        saved = Rollback::SaveNetplayReplay(replay_path);
+        if (saved)
+          INFO_LOG_FMT(NETPLAY, "Saved managed Netplay Replay to {}", replay_path);
+        else
+          ERROR_LOG_FMT(NETPLAY, "Could not save managed Netplay Replay to {}", replay_path);
+      }
+    }
+    Rollback::StopNetplayReplay();
+    m_managed_session->netplay_replay_recording_started = false;
+    emit RecordingStatusChanged(false);
+    NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: managed NPR recording stopped (saved={})", saved);
+    return;
+  }
+
+  if (Rollback::IsNetplayReplayPlaying())
+    Rollback::StopNetplayReplay();
+
   auto& movie = m_system.GetMovie();
   if (movie.IsRecordingInput())
     OnExportRecording();
   if (movie.IsMovieActive())
     movie.EndPlayInput(false);
   emit RecordingStatusChanged(false);
+  NOTICE_LOG_FMT(NETPLAY, "Shutdown lifecycle: OnStopRecording completed");
 }
 
 void MainWindow::OnExportRecording()

@@ -69,6 +69,8 @@
 #include "Core/PowerPC/GDBStub.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/GekkoRollback.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
@@ -100,6 +102,7 @@ static std::thread s_emu_thread;
 static Common::HookableEvent<Core::State> s_state_changed_event;
 
 static bool s_is_throttler_temp_disabled = false;
+static std::atomic_bool s_replay_boot_fast_forward_active{false};
 static bool s_frame_step = false;
 static std::atomic<bool> s_stop_frame_step;
 
@@ -140,6 +143,16 @@ bool GetIsThrottlerTempDisabled()
 void SetIsThrottlerTempDisabled(bool disable)
 {
   s_is_throttler_temp_disabled = disable;
+}
+
+bool IsReplayBootFastForwardActive()
+{
+  return s_replay_boot_fast_forward_active.load(std::memory_order_acquire);
+}
+
+void SetReplayBootFastForwardActive(bool active)
+{
+  s_replay_boot_fast_forward_active.store(active, std::memory_order_release);
 }
 
 void FrameUpdateOnCPUThread()
@@ -262,30 +275,65 @@ static void ResetRumble()
 // Called from GUI thread
 void Stop(Core::System& system)  // - Hammertime!
 {
+  NOTICE_LOG_FMT(CORE,
+                 "Shutdown lifecycle: Core::Stop entered "
+                 "(caller_is_cpu_thread={}, state={}, dual_core={}, gekko={})",
+                 IsCPUThread(), static_cast<int>(s_state.load()), system.IsDualCoreMode(),
+                 Rollback::IsGekkoSessionActive());
   {
     std::lock_guard lock(s_core_mutex);
 
     const State state = s_state.load();
     if (state == State::Stopping || state == State::Uninitialized)
+    {
+      NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: Core::Stop ignored duplicate request (state={})",
+                     static_cast<int>(state));
       return;
+    }
+  }
 
+  // StopGekkoSession disarms dirty-page tracking and clears JIT blocks.  It must run while the
+  // core still reports Running so CPUThreadGuard can pause the CPU before touching live JIT code.
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: stopping Gekko session before Stopping state");
+  Rollback::StopGekkoSession();
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: Gekko session stopped");
+
+  {
+    std::lock_guard lock(s_core_mutex);
+    const State state = s_state.load();
+    if (state == State::Stopping || state == State::Uninitialized)
+    {
+      NOTICE_LOG_FMT(CORE,
+                     "Shutdown lifecycle: Core::Stop lost stop race after Gekko teardown "
+                     "(state={})",
+                     static_cast<int>(state));
+      return;
+    }
     s_state.store(State::Stopping);
   }
 
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: state changed to Stopping");
   NotifyStateChanged(State::Stopping);
 
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: closing achievements game context");
   AchievementManager::GetInstance().CloseGame();
 
   // Dump left over jobs
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: dispatching pending host jobs");
   HostDispatchJobs(system);
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: pending host jobs dispatched");
 
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: pausing FIFO emulation state");
   system.GetFifo().EmulatorState(false);
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: FIFO emulation state paused");
 
   INFO_LOG_FMT(CONSOLE, "Stop [Main Thread]\t\t---- Shutting down ----");
 
   // Stop the CPU
   INFO_LOG_FMT(CONSOLE, "{}", StopMessage(true, "Stop CPU"));
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: requesting CPU stop");
   system.GetCPU().Stop();
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: CPU stop requested");
 }
 
 void DeclareAsCPUThread()
@@ -455,10 +503,12 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
   };
 
   const auto deinit_video = [] {
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: video backend shutdown started");
     // Clear on screen messages that haven't expired
     OSD::ClearMessages();
 
     g_video_backend->Shutdown();
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: video backend shutdown completed");
   };
 
   if (system.IsDualCoreMode())
@@ -476,6 +526,7 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
         return;
 
       system.GetFifo().RunGpuLoop();
+      NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: GPU loop exited");
       INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "Video Loop Ended"));
 
       deinit_video();
@@ -485,9 +536,12 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
     {
       // Return a scope guard that signals the GPU thread to stop then joins it.
       return std::make_unique<GuardType>([&, gpu_thread = std::move(gpu_thread)]() mutable {
+        NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: requesting GPU loop exit");
         INFO_LOG_FMT(CONSOLE, "{}", StopMessage(true, "Wait for Video Loop to exit ..."));
         system.GetFifo().ExitGpuLoop();
+        NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: joining GPU thread");
         gpu_thread.join();
+        NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: GPU thread joined");
         INFO_LOG_FMT(CONSOLE, "{}", StopMessage(true, "GPU thread stopped."));
       });
     }
@@ -511,6 +565,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
 {
   NotifyStateChanged(State::Starting);
   Common::ScopeGuard flag_guard{[] {
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: final emulation-thread cleanup reached");
     {
       std::lock_guard lock(s_core_mutex);
       s_state.store(State::Uninitialized);
@@ -518,6 +573,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
 
     NotifyStateChanged(State::Uninitialized);
 
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: state changed to Uninitialized");
     INFO_LOG_FMT(CONSOLE, "Stop\t\t---- Shutdown complete ----");
   }};
 
@@ -545,28 +601,6 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   const bool delete_savestate =
       boot_session_data.GetDeleteSavestate() == DeleteSavestateAfterBoot::Yes;
 
-  bool sync_sd_folder = system.IsWii() && Config::Get(Config::MAIN_WII_SD_CARD) &&
-                        Config::Get(Config::MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC);
-  if (sync_sd_folder)
-  {
-    sync_sd_folder = Common::SyncSDFolderToSDImage([] { return false; }, Core::WantsDeterminism());
-  }
-
-  Common::ScopeGuard sd_folder_sync_guard{[sync_sd_folder] {
-    if (sync_sd_folder && Config::Get(Config::MAIN_ALLOW_SD_WRITES))
-    {
-      const bool sync_ok = Common::SyncSDImageToSDFolder([] { return false; });
-      if (!sync_ok)
-      {
-        PanicAlertFmtT(
-            "Failed to sync SD card with folder. All changes made this session will be "
-            "discarded on next boot if you do not manually re-issue a resync in Config > "
-            "Wii > SD Card Settings > {0}!",
-            Common::GetStringT(Common::SD_UNPACK_TEXT));
-      }
-    }
-  }};
-
   // Wiimote input config is loaded in OnESTitleChanged
 
   FreeLook::LoadInputConfig();
@@ -579,10 +613,11 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
 
   HW::Init(system,
            NetPlay::IsNetPlayRunning() ? &(boot_session_data.GetNetplaySettings()->sram) : nullptr);
-
   Common::ScopeGuard hw_guard{[&system] {
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: hardware shutdown started");
     INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "Shutting down HW"));
     HW::Shutdown(system);
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: hardware shutdown completed");
     INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "HW shutdown"));
 
     // The config must be restored only after the whole HW has shut down,
@@ -644,8 +679,11 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   // This is done here after Boot and not in BootManager to ensure that we operate
   // with the correct title context since save copying requires title directories to exist.
   Common::ScopeGuard wiifs_guard{[&boot_session_data] {
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: Wii filesystem cleanup started");
     Core::CleanUpWiiFileSystemContents(boot_session_data);
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: Wii filesystem contents cleaned");
     boot_session_data.InvokeWiiSyncCleanup();
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: Wii sync cleanup completed");
   }};
   if (system.IsWii())
     Core::InitializeWiiFileSystemContents(savegame_redirect, boot_session_data);
@@ -672,6 +710,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
 
   // Become the CPU thread.
   cpu_thread_func(system, savestate_path, delete_savestate);
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: CPU execution loop returned to EmuThread");
 }
 
 // Set or get the running state
@@ -890,6 +929,7 @@ void Callback_NewField(Core::System& system)
   }
 
   AchievementManager::GetInstance().DoFrame();
+  Rollback::SignalVIBoundary(Rollback::FrameBoundary::VINewField);
 }
 
 void UpdateTitle(Core::System& system)
@@ -918,11 +958,19 @@ void Shutdown(Core::System& system)
   // shut down.
   // For more info read "DirectX Graphics Infrastructure (DXGI): Best Practices"
   // on MSDN.
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: Core::Shutdown entered (joinable={})",
+                 s_emu_thread.joinable());
   if (s_emu_thread.joinable())
+  {
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: UI thread joining emulation thread");
     s_emu_thread.join();
+    NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: UI thread joined emulation thread");
+  }
 
   // Make sure there's nothing left over in case we're about to exit.
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: dispatching final host jobs");
   HostDispatchJobs(system);
+  NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: Core::Shutdown completed");
 }
 
 Common::EventHook AddOnStateChangedCallback(StateChangedCallbackFunc callback)
@@ -942,7 +990,8 @@ void UpdateWantDeterminism(Core::System& system, bool initial)
   // For now, this value is not itself configurable.  Instead, individual
   // settings that depend on it, such as GPU determinism mode. should have
   // override options for testing,
-  bool new_want_determinism = system.GetMovie().IsMovieActive() || NetPlay::IsNetPlayRunning();
+  bool new_want_determinism = system.GetMovie().IsMovieActive() || NetPlay::IsNetPlayRunning() ||
+                              Rollback::IsNetplayReplayPlaying();
   if (new_want_determinism != s_wants_determinism || initial)
   {
     NOTICE_LOG_FMT(COMMON, "Want determinism <- {}", new_want_determinism ? "true" : "false");

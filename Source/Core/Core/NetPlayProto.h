@@ -123,6 +123,7 @@ struct NetSettings
   bool golf_mode = false;
   bool use_fma = false;
   bool hide_remote_gbas = false;
+  u8 rollback_frame_boundary = 5;
 
   Sram sram;
 
@@ -176,6 +177,8 @@ enum class MessageID : u8
   PadHostData = 0x63,
   GBAConfig = 0x64,
   PadBufferPlayer = 0x66,
+  GekkoInputDelay = 0x67,
+  GekkoAutoPing = 0x68,
 
   WiimoteData = 0x70,
   WiimoteMapping = 0x71,
@@ -194,10 +197,15 @@ enum class MessageID : u8
   ClientCapabilities = 0xA5,
   HostInputAuthority = 0xA6,
   PowerButton = 0xA7,
+  PresentationPauseRequest = 0xA8,
+  PresentationPauseBegin = 0xA9,
+  PresentationPauseAck = 0xAA,
+  PresentationPauseReady = 0xAB,
+  PresentationPauseEnd = 0xAC,
+  PresentationPauseReject = 0xAD,
 
   TimeBase = 0xB0,
   DesyncDetected = 0xB1,
-
   ComputeGameDigest = 0xC0,
   GameDigestProgress = 0xC1,
   GameDigestResult = 0xC2,
@@ -221,7 +229,9 @@ enum class ConnectionError : u8
   ServerFull = 1,
   GameRunning = 2,
   VersionMismatch = 3,
-  NameTooLong = 4
+  NameTooLong = 4,
+  ManagedSessionMismatch = 5,
+  ManagedSeatUnavailable = 6
 };
 
 enum class SyncSaveDataID : u8
