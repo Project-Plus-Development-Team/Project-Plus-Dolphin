@@ -27,6 +27,8 @@
 #include "Core/HotkeyManager.h"
 #include "Core/IOS/IOS.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Rollback/GekkoRollback.h"
+#include "Core/Rollback/ReplayControls.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "Core/WiiUtils.h"
@@ -277,6 +279,19 @@ void HotkeyScheduler::Run()
 
       // Frame advance
       HandleFrameStepHotkeys();
+
+      // Replays
+      if (Rollback::IsNetplayReplayPlaying())
+      {
+        if (IsHotkey(HK_REPLAY_PLAY_PAUSE))
+          emit TogglePauseHotkey();
+        if (IsHotkey(HK_REPLAY_FRAME_ADVANCE))
+          Core::QueueHostJob([](auto& system) { Core::DoFrameStep(system); });
+        if (IsHotkey(HK_REPLAY_SLOWER))
+          ReplayControls::StepSpeed(-1);
+        if (IsHotkey(HK_REPLAY_FASTER))
+          ReplayControls::StepSpeed(1);
+      }
 
       // Screenshot
       if (IsHotkey(HK_SCREENSHOT))

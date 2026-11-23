@@ -375,6 +375,8 @@ add_executable(project-plus-dolphin
   QtUtils/WrapInScrollArea.h
   RenderWidget.cpp
   RenderWidget.h
+  ReplayControlBar.cpp
+  ReplayControlBar.h
   ResourcePackManager.cpp
   ResourcePackManager.h
   Resources.cpp

@@ -275,6 +275,11 @@ void VideoBackendBase::DoState(PointerWrap& p,
                                u8* rollback_layout_base)
 {
   auto& system = Core::System::GetInstance();
+  if (VideoCommon_UsesSplitRollbackVideoState())
+  {
+    VideoCommon_DoStateRollbackCPU(p);
+    return;
+  }
   if (!system.IsDualCoreMode())
   {
     VideoCommon_DoState(p, rollback_section_ends, rollback_layout_base);

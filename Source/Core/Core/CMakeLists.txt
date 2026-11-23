@@ -579,6 +579,8 @@ add_library(core
   Rollback/BrawlControllerProfile.h
   Rollback/GekkoRollback.cpp
   Rollback/GekkoRollback.h
+  Rollback/ReplayControls.cpp
+  Rollback/ReplayControls.h
   Rollback/Rollback.cpp
   Rollback/Rollback.h
   Rollback/UndoLog.cpp

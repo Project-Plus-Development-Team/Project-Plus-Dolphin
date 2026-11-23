@@ -100,8 +100,7 @@ public:
   void SetNetplayReplay(bool netplay_replay);
 
   const std::string& GetBrawlReplayPath() const;
-  bool IsProjectPlusReplay() const;
-  void SetBrawlReplay(std::string replay_path, bool project_plus);
+  void SetBrawlReplay(std::string replay_path);
 
 private:
   std::optional<std::string> m_savestate_path;
@@ -116,7 +115,6 @@ private:
   std::vector<Rollback::BrawlControllerProfile> m_brawl_controller_profiles;
   bool m_netplay_replay = false;
   std::string m_brawl_replay_path;
-  bool m_project_plus_replay = false;
 };
 
 struct BootParameters

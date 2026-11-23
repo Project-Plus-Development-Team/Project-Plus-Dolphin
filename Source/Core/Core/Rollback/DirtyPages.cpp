@@ -12,6 +12,10 @@
 #include <string_view>
 #include <thread>
 
+#if defined(_M_X86_64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
+
 #include "Common/Buffer.h"
 #include "Common/Logging/Log.h"
 #include "Core/HW/DSP.h"
@@ -114,19 +118,55 @@ u32 PhysicalOf(const Area& area, std::size_t page_in_area)
   return area.physical_address + static_cast<u32>(page_in_area * PAGE);
 }
 
-// Copies `contents` over the live page at `live` if they differ. Report the exact changed guest
-// cache lines so the caller does not invalidate JIT code merely because unrelated data shares its
-// 4 KiB dirty-tracking page.
+bool CacheLineDiffers(const u8* live, const u8* contents)
+{
+#if defined(_M_X86_64) || defined(__x86_64__)
+  // x86-64 guarantees SSE2. Compare the complete 32-byte guest cache line inline instead of
+  // calling memcmp once for the page and then calling it again for every line in a changed page.
+  const __m128i live0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(live));
+  const __m128i live1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(live + 16));
+  const __m128i saved0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(contents));
+  const __m128i saved1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(contents + 16));
+  const int equal0 = _mm_movemask_epi8(_mm_cmpeq_epi8(live0, saved0));
+  const int equal1 = _mm_movemask_epi8(_mm_cmpeq_epi8(live1, saved1));
+  return equal0 != 0xffff || equal1 != 0xffff;
+#else
+  return std::memcmp(live, contents, JIT_CACHE_LINE) != 0;
+#endif
+}
+
+// Copies `contents` over the live page at `live` if they differ. Report exact changed guest cache
+// line runs so the caller does not invalidate JIT code merely because unrelated data shares its
+// 4 KiB restore block. This deliberately makes one comparison pass: the old path first compared
+// the whole page and then compared every cache line in a changed page a second time.
 void ReplacePage(u8* live, const u8* contents, u32 physical,
                  const std::function<void(u32, u32)>& changed)
 {
-  if (std::memcmp(live, contents, PAGE) == 0)
-    return;
+  bool page_differs = false;
+  bool run_open = false;
+  std::size_t run_start = 0;
   for (std::size_t offset = 0; offset < PAGE; offset += JIT_CACHE_LINE)
   {
-    if (std::memcmp(live + offset, contents + offset, JIT_CACHE_LINE) != 0)
-      changed(physical + static_cast<u32>(offset), static_cast<u32>(JIT_CACHE_LINE));
+    if (CacheLineDiffers(live + offset, contents + offset))
+    {
+      page_differs = true;
+      if (!run_open)
+      {
+        run_open = true;
+        run_start = offset;
+      }
+    }
+    else if (run_open)
+    {
+      changed(physical + static_cast<u32>(run_start), static_cast<u32>(offset - run_start));
+      run_open = false;
+    }
   }
+
+  if (!page_differs)
+    return;
+  if (run_open)
+    changed(physical + static_cast<u32>(run_start), static_cast<u32>(PAGE - run_start));
   std::memcpy(live, contents, PAGE);
 }
 

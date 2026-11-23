@@ -25,6 +25,7 @@ struct GekkoSession {
     virtual i32 CurrentFrame() = 0;
     virtual i32 LastReceivedFrame(i32 player) = 0;
     virtual void NetworkStats(i32 player, GekkoNetworkStats* stats) = 0;
+    virtual void RollbackStats(GekkoRollbackStats* stats) { *stats = GekkoRollbackStats(); }
     virtual void NetworkPoll() = 0;
     virtual ~GekkoSession() = default;
 };
@@ -58,6 +59,8 @@ namespace Gekko {
         i32 LastReceivedFrame(i32 player) override { return _sync.GetLastReceivedFrom(player); }
 
         void NetworkStats(i32 player, GekkoNetworkStats* stats) override;
+
+        void RollbackStats(GekkoRollbackStats* stats) override;
 
         void NetworkPoll() override;
 
@@ -95,6 +98,14 @@ namespace Gekko {
         void SessionIntegrityCheck();
 
 	private:
+        struct RollbackCounters {
+            u32 count = 0;
+            u32 last_frames = 0;
+            u32 max_frames = 0;
+            u32 stalls = 0;
+            u64 total_frames = 0;
+        };
+
 		bool _started;
 
 		Frame _last_saved_frame;
@@ -118,6 +129,8 @@ namespace Gekko {
 		StateStorage _storage;
 
         GameEventSystem _game_events;
+
+        RollbackCounters _rollback_stats;
 	};
 
 	class SpectatorSession : public GekkoSession {

@@ -36,6 +36,65 @@ static std::atomic<bool> s_skip_render{false};
 static std::atomic<bool> s_skip_present{false};
 static std::atomic<bool> s_rollback_snapshot{false};
 static std::atomic<bool> s_snapshot_redisplays{false};
+static std::atomic<bool> s_split_rollback_video_state{false};
+
+void VideoCommon_SetSplitRollbackVideoState(bool split)
+{
+  s_split_rollback_video_state.store(split, std::memory_order_release);
+}
+
+bool VideoCommon_UsesSplitRollbackVideoState()
+{
+  return s_split_rollback_video_state.load(std::memory_order_acquire);
+}
+
+void VideoCommon_DoStateRollbackCPU(PointerWrap& p)
+{
+  auto& system = Core::System::GetInstance();
+  system.GetFifo().DoStateRollbackCPU(p);
+  p.DoMarker("Fifo rollback CPU");
+  system.GetCommandProcessor().DoState(p);
+  p.DoMarker("CommandProcessor rollback CPU");
+  system.GetPixelEngine().DoState(p);
+  p.DoMarker("PixelEngine rollback CPU");
+}
+
+void VideoCommon_DoStateRollbackGPU(PointerWrap& p)
+{
+  auto& system = Core::System::GetInstance();
+  if (p.IsReadMode())
+    g_vertex_manager->Flush();
+
+  p.Do(bpmem);
+  p.DoMarker("BP Memory rollback GPU");
+  p.Do(g_main_cp_state);
+  p.DoMarker("CP Memory rollback GPU");
+  p.Do(xfmem);
+  p.DoMarker("XF Memory rollback GPU");
+  p.DoArray(s_tex_mem);
+  p.DoMarker("texMem rollback GPU");
+  TMEM::DoState(p);
+  p.DoMarker("TMEM rollback GPU");
+  system.GetPixelShaderManager().DoState(p);
+  system.GetVertexShaderManager().DoState(p);
+  system.GetGeometryShaderManager().DoState(p);
+  p.DoMarker("Shader managers rollback GPU");
+  g_vertex_manager->DoState(p);
+  p.DoMarker("VertexManager rollback GPU");
+  g_presenter->DoState(p);
+  g_frame_dumper->DoState(p);
+  p.DoMarker("Presenter rollback GPU");
+  g_widescreen->DoState(p);
+  system.GetXFStateManager().DoState(p);
+  p.DoMarker("XFStateManager rollback GPU");
+
+  if (p.IsReadMode())
+  {
+    CopyPreprocessCPStateFromMain();
+    BPReload();
+    VertexLoaderManager::MarkAllDirty();
+  }
+}
 
 void VideoCommon_SetRollbackSnapshot(bool snapshot)
 {

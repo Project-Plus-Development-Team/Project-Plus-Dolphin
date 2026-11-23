@@ -274,7 +274,8 @@ if(MSVC)
   # Ignore warnings in external headers
   add_compile_options(/external:anglebrackets)
   add_compile_options(/external:W0)
-  add_compile_options(/external:templates-)
+  # Use the equivalent dash form so sccache treats this as a flag, not an input file.
+  add_compile_options(-external:templates-)
 
   # Request deterministic builds
   add_compile_options(/experimental:deterministic)

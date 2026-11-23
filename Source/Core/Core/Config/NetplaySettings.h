@@ -46,6 +46,7 @@ extern const Info<u32> NETPLAY_ROLLBACK_FRAMES;
 extern const Info<u32> NETPLAY_ROLLBACK_INPUT_DELAY;
 extern const Info<u32> NETPLAY_ROLLBACK_FRAME_BOUNDARY;
 
+extern const Info<bool> NETPLAY_ENABLE_INGAME_CHAT;
 extern const Info<bool> NETPLAY_BRAWL_MUSIC_OFF;
 extern const Info<bool> NETPLAY_SPECTATOR_MODE;
 extern const Info<bool> NETPLAY_ROLLBACK_DEBUG_P2_CSTICK;

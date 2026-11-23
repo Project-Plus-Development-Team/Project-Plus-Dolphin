@@ -175,7 +175,7 @@ public:
         const u8* start_address;
 
         auto& fifo = system.GetFifo();
-        if (fifo.UseDeterministicGPUThread())
+        if (fifo.UseDeterministicGPUThreadForDecoding())
         {
           start_address = static_cast<u8*>(fifo.PopFifoAuxBuffer(size));
         }

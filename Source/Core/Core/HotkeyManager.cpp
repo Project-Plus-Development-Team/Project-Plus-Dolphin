@@ -199,7 +199,12 @@ constexpr std::array<const char*, NUM_HOTKEYS> s_hotkey_labels{{
     _trans("4x"),
 
     _trans("Show Skylanders Portal"),
-    _trans("Show Infinity Base")
+    _trans("Show Infinity Base"),
+
+    _trans("Play / Pause"),
+    _trans("Frame Advance"),
+    _trans("Slower"),
+    _trans("Faster")
 }};
 // clang-format on
 static_assert(NUM_HOTKEYS == s_hotkey_labels.size(), "Wrong count of hotkey_labels");
@@ -327,7 +332,8 @@ constexpr std::array<HotkeyGroupInfo, NUM_HOTKEY_GROUPS> s_groups_info = {
      {_trans("GBA Core"), HK_GBA_LOAD, HK_GBA_RESET, true},
      {_trans("GBA Volume"), HK_GBA_VOLUME_DOWN, HK_GBA_TOGGLE_MUTE, true},
      {_trans("GBA Window Size"), HK_GBA_1X, HK_GBA_4X, true},
-     {_trans("USB Emulation Devices"), HK_SKYLANDERS_PORTAL, HK_INFINITY_BASE}}};
+     {_trans("USB Emulation Devices"), HK_SKYLANDERS_PORTAL, HK_INFINITY_BASE},
+     {_trans("Replays"), HK_REPLAY_PLAY_PAUSE, HK_REPLAY_FASTER}}};
 
 HotkeyManager::HotkeyManager()
 {
@@ -440,6 +446,24 @@ void HotkeyManager::LoadDefaults(const ControllerInterface& ciface)
   set_key_expression(HK_TOGGLE_THROTTLE, "TAB");
 #else
   set_key_expression(HK_TOGGLE_THROTTLE, "Tab");
+#endif
+
+  // Replays
+#ifdef _WIN32
+  set_key_expression(HK_REPLAY_PLAY_PAUSE, "SPACE");
+  set_key_expression(HK_REPLAY_FRAME_ADVANCE, "PERIOD");
+  set_key_expression(HK_REPLAY_SLOWER, "MINUS");
+  set_key_expression(HK_REPLAY_FASTER, "EQUALS");
+#elif defined(__APPLE__)
+  set_key_expression(HK_REPLAY_PLAY_PAUSE, "Space");
+  set_key_expression(HK_REPLAY_FRAME_ADVANCE, "`.`");
+  set_key_expression(HK_REPLAY_SLOWER, "`-`");
+  set_key_expression(HK_REPLAY_FASTER, "`=`");
+#else
+  set_key_expression(HK_REPLAY_PLAY_PAUSE, "space");
+  set_key_expression(HK_REPLAY_FRAME_ADVANCE, "period");
+  set_key_expression(HK_REPLAY_SLOWER, "minus");
+  set_key_expression(HK_REPLAY_FASTER, "equal");
 #endif
 
   // Savestates

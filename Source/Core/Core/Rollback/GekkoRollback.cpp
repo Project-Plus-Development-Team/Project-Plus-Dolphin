@@ -24,6 +24,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #if defined(_M_X86_64) || defined(__x86_64__)
 #include <xmmintrin.h>
 #elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM64EC))
@@ -100,26 +104,30 @@ constexpr u64 P2_INPUT_SPAM_START_FRAME = 500;
 constexpr u8 GEKKO_INPUT_PACKET_TYPE = 1;
 constexpr std::string_view SIMULATED_P1_ADDRESS = "in-process-p1";
 
-std::mutex s_presentation_change_mutex;
-std::function<void()> s_pending_presentation_change;
-
-void RunPendingPresentationChange()
-{
-  std::function<void()> change;
-  {
-    std::lock_guard lock(s_presentation_change_mutex);
-    change = std::move(s_pending_presentation_change);
-    s_pending_presentation_change = {};
-  }
-
-  if (!change)
-    return;
-
-  NOTICE_LOG_FMT(VIDEO, "Running local presentation change at rollback frame boundary");
-  change();
-  NOTICE_LOG_FMT(VIDEO, "Local presentation change completed at rollback frame boundary");
-}
 constexpr std::string_view SIMULATED_P2_ADDRESS = "in-process-p2";
+
+static std::optional<u64> GetCurrentThreadCpuTimeNanoseconds()
+{
+#ifdef _WIN32
+  FILETIME creation_time{};
+  FILETIME exit_time{};
+  FILETIME kernel_time{};
+  FILETIME user_time{};
+  if (!GetThreadTimes(GetCurrentThread(), &creation_time, &exit_time, &kernel_time, &user_time))
+    return std::nullopt;
+
+  ULARGE_INTEGER kernel{};
+  kernel.LowPart = kernel_time.dwLowDateTime;
+  kernel.HighPart = kernel_time.dwHighDateTime;
+  ULARGE_INTEGER user{};
+  user.LowPart = user_time.dwLowDateTime;
+  user.HighPart = user_time.dwHighDateTime;
+  return (kernel.QuadPart + user.QuadPart) * 100;
+#else
+  return std::nullopt;
+#endif
+}
+
 constexpr u32 BRAWL_FRAME_HOOK_ADDR = 0x80017504;
 constexpr u32 BRAWL_EXPECTED_OPCODE = 0x90170100;  // stw r0, 0x100(r23)
 constexpr std::array<u8, 4> RAM_DIAGNOSTIC_MAGIC{'R', 'M', 'D', 'G'};
@@ -618,7 +626,9 @@ struct GekkoManager
   std::string netplay_replay_game_key;
   std::map<s32, std::vector<u8>> netplay_replay_frames;
   std::vector<std::pair<s32, std::vector<u8>>> netplay_replay_playback_frames;
-  std::size_t netplay_replay_playback_index = 0;
+  std::atomic<std::size_t> netplay_replay_playback_index{0};
+  std::atomic<u64> netplay_replay_playback_total{0};
+  std::atomic<double> netplay_replay_frame_rate{0.0};
   std::vector<std::pair<s32, WireInput>> replay_local_inputs;
   std::vector<ControllerType> netplay_replay_controller_types;
   std::vector<std::pair<s32, std::vector<u8>>> replay_expected_inputs;
@@ -687,6 +697,7 @@ struct GekkoManager
   u64 perf_delay_transition_min = 0;
   u64 perf_delay_transition_max = 0;
   std::optional<std::chrono::steady_clock::time_point> frame_execution_start;
+  std::optional<u64> frame_execution_thread_cpu_start_ns;
   bool frame_execution_resim = false;
   int frame_execution_gekko_frame = -1;
   ResimJitCompileStats frame_execution_jit_start{};
@@ -694,6 +705,11 @@ struct GekkoManager
   u64 perf_replay_exec_count = 0;
   double perf_replay_exec_ms = 0.0;
   double perf_replay_exec_max_ms = 0.0;
+  u64 perf_replay_thread_cpu_count = 0;
+  double perf_replay_thread_cpu_ms = 0.0;
+  double perf_replay_thread_cpu_max_ms = 0.0;
+  double perf_replay_descheduled_ms = 0.0;
+  double perf_replay_descheduled_max_ms = 0.0;
   u64 perf_resim_enter_sync_count = 0;
   double perf_resim_enter_sync_ms = 0.0;
   double perf_resim_enter_sync_max_ms = 0.0;
@@ -2214,6 +2230,8 @@ bool InstallNetplayReplay(ParsedNetplayReplay replay)
       header.game_key.data(), static_cast<std::size_t>(game_key_end - header.game_key.begin()));
   g_manager.netplay_replay_playback_frames = std::move(replay.frames);
   g_manager.netplay_replay_playback_index = 0;
+  g_manager.netplay_replay_playback_total.store(g_manager.netplay_replay_playback_frames.size(),
+                                                std::memory_order_relaxed);
   g_manager.netplay_replay_initial_rtc = header.initial_rtc;
   g_manager.netplay_replay_initial_digest.frame = header.first_frame;
   g_manager.netplay_replay_initial_digest.root = header.initial_root;
@@ -2310,6 +2328,13 @@ bool IsNetplayReplayPlaying()
   return g_manager.netplay_replay_playing.load(std::memory_order_relaxed);
 }
 
+NetplayReplayPlaybackPosition GetNetplayReplayPlaybackPosition()
+{
+  return {g_manager.netplay_replay_playback_index.load(std::memory_order_relaxed),
+          g_manager.netplay_replay_playback_total.load(std::memory_order_relaxed),
+          g_manager.netplay_replay_frame_rate.load(std::memory_order_relaxed)};
+}
+
 bool IsNetplayReplayInputActive()
 {
   std::lock_guard lk(g_manager.mutex);
@@ -2324,6 +2349,8 @@ void StopNetplayReplay()
   g_manager.netplay_replay_frames.clear();
   g_manager.netplay_replay_playback_frames.clear();
   g_manager.netplay_replay_playback_index = 0;
+  g_manager.netplay_replay_playback_total.store(0, std::memory_order_relaxed);
+  g_manager.netplay_replay_frame_rate.store(0.0, std::memory_order_relaxed);
   g_manager.netplay_replay_initial_rtc = 0;
   g_manager.netplay_replay_initial_digest = {};
   g_manager.netplay_replay_initial_digest_valid = false;
@@ -2343,22 +2370,6 @@ bool IsGekkoSessionActive()
 bool IsGekkoFrameBoundary(FrameBoundary boundary)
 {
   return g_manager.active.load(std::memory_order_acquire) && g_manager.frame_boundary == boundary;
-}
-
-bool QueueLocalPresentationChange(std::function<void()> change)
-{
-  if (!change || !g_manager.active.load(std::memory_order_acquire))
-    return false;
-
-  std::lock_guard lock(s_presentation_change_mutex);
-  if (!g_manager.active.load(std::memory_order_acquire))
-    return false;
-
-  // A second window-state notification before the next frame supersedes the first one. Only the
-  // final requested presentation state matters, and executing both would recreate the surface
-  // twice at consecutive boundaries.
-  s_pending_presentation_change = std::move(change);
-  return true;
 }
 
 void SetGekkoLocalDelay(int local_delay)
@@ -2673,6 +2684,7 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
   g_manager.perf_delay_transition_min = 0;
   g_manager.perf_delay_transition_max = 0;
   g_manager.frame_execution_start.reset();
+  g_manager.frame_execution_thread_cpu_start_ns.reset();
   g_manager.frame_execution_resim = false;
   g_manager.frame_execution_gekko_frame = -1;
   if (IsDetailedResimProfilingEnabled())
@@ -2683,6 +2695,11 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
   g_manager.perf_replay_exec_count = 0;
   g_manager.perf_replay_exec_ms = 0.0;
   g_manager.perf_replay_exec_max_ms = 0.0;
+  g_manager.perf_replay_thread_cpu_count = 0;
+  g_manager.perf_replay_thread_cpu_ms = 0.0;
+  g_manager.perf_replay_thread_cpu_max_ms = 0.0;
+  g_manager.perf_replay_descheduled_ms = 0.0;
+  g_manager.perf_replay_descheduled_max_ms = 0.0;
   g_manager.perf_resim_enter_sync_count = 0;
   g_manager.perf_resim_enter_sync_ms = 0.0;
   g_manager.perf_resim_enter_sync_max_ms = 0.0;
@@ -2934,10 +2951,6 @@ void StopGekkoSession()
 
   g_manager.stop_requested.store(true, std::memory_order_relaxed);
   g_manager.active.store(false, std::memory_order_release);
-  {
-    std::lock_guard presentation_lock(s_presentation_change_mutex);
-    s_pending_presentation_change = {};
-  }
   g_manager.netplay_replay_session = false;
   g_manager.vi_boundary_pending.store(false, std::memory_order_relaxed);
   g_manager.precise_vi_tail.store(false, std::memory_order_relaxed);
@@ -3733,6 +3746,18 @@ static void MaybeLogPerformance(Core::System& system)
       g_manager.perf_real_gaps_over_25_ms, g_manager.perf_real_gaps_over_33_ms,
       g_manager.perf_real_gaps_over_50_ms, gekko_frames_ahead(g_manager.session));
 
+  if (g_manager.perf_replay_thread_cpu_count != 0)
+  {
+    NOTICE_LOG_FMT(
+        CORE,
+        "GekkoNet replay scheduling: thread CPU {:.3f}/{:.3f} ms avg/max; off-CPU "
+        "{:.3f}/{:.3f} ms avg/max ({} replay frames)",
+        average(g_manager.perf_replay_thread_cpu_ms, g_manager.perf_replay_thread_cpu_count),
+        g_manager.perf_replay_thread_cpu_max_ms,
+        average(g_manager.perf_replay_descheduled_ms, g_manager.perf_replay_thread_cpu_count),
+        g_manager.perf_replay_descheduled_max_ms, g_manager.perf_replay_thread_cpu_count);
+  }
+
   NOTICE_LOG_FMT(CORE,
                  "GekkoNet resim transitions: enter SyncGPU {:.3f}/{:.3f} ms ({}); exit SyncGPU "
                  "{:.3f}/{:.3f} ms ({})",
@@ -3974,6 +3999,11 @@ static void MaybeLogPerformance(Core::System& system)
   g_manager.perf_replay_exec_count = 0;
   g_manager.perf_replay_exec_ms = 0.0;
   g_manager.perf_replay_exec_max_ms = 0.0;
+  g_manager.perf_replay_thread_cpu_count = 0;
+  g_manager.perf_replay_thread_cpu_ms = 0.0;
+  g_manager.perf_replay_thread_cpu_max_ms = 0.0;
+  g_manager.perf_replay_descheduled_ms = 0.0;
+  g_manager.perf_replay_descheduled_max_ms = 0.0;
   g_manager.perf_resim_enter_sync_count = 0;
   g_manager.perf_resim_enter_sync_ms = 0.0;
   g_manager.perf_resim_enter_sync_max_ms = 0.0;
@@ -4150,9 +4180,11 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
           g_manager.current_burst_jit_blocks_invalidated = 0;
         }
         const auto start = std::chrono::steady_clock::now();
+        Rollback::BeginResimulationBatch(system);
         if (!g_manager.ring->Load(system, SnapshotFrameKey(event.frame)))
         {
           ERROR_LOG_FMT(CORE, "GekkoNet: Failed to restore rollback frame {}", event.frame);
+          Rollback::SetResimulating(false);
           g_manager.stop_requested.store(true, std::memory_order_relaxed);
           return PrepareFrameResult::NoFrame;
         }
@@ -4329,6 +4361,7 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
       // Start execution timing after the resimulation transition and input/boundary setup. This
       // measures the guest frame itself instead of charging the first replay frame for SyncGPU.
       g_manager.frame_execution_start = std::chrono::steady_clock::now();
+      g_manager.frame_execution_thread_cpu_start_ns = GetCurrentThreadCpuTimeNanoseconds();
       if (IsDetailedResimProfilingEnabled())
       {
         g_manager.frame_execution_jit_start = GetResimJitCompileStats();
@@ -4387,11 +4420,6 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
     ppc_state.npc = BRAWL_FRAME_HOOK_ADDR;
   }
 
-  // Presentation changes are local host operations. Run them only at a complete emulated-frame
-  // boundary and before taking the rollback manager lock. The callback uses Dolphin's existing
-  // CPU-thread GPU quiescence path, so FIFO cannot consume guest RAM while the backend changes.
-  RunPendingPresentationChange();
-
   PatchEngine::ApplyNetplayMusicPatchAtRollbackBoundary(guard,
                                                         g_manager.disable_project_plus_music);
 
@@ -4401,6 +4429,7 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
 
   if (g_manager.frame_execution_start)
   {
+    const std::optional<u64> thread_cpu_end_ns = GetCurrentThreadCpuTimeNanoseconds();
     const double elapsed = ElapsedMs(*g_manager.frame_execution_start);
     if (g_manager.frame_execution_resim)
     {
@@ -4409,6 +4438,22 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
       ++g_manager.perf_replay_exec_count;
       g_manager.perf_replay_exec_ms += elapsed;
       g_manager.perf_replay_exec_max_ms = std::max(g_manager.perf_replay_exec_max_ms, elapsed);
+      if (thread_cpu_end_ns && g_manager.frame_execution_thread_cpu_start_ns &&
+          *thread_cpu_end_ns >= *g_manager.frame_execution_thread_cpu_start_ns)
+      {
+        const double thread_cpu_ms = static_cast<double>(
+                                         *thread_cpu_end_ns -
+                                         *g_manager.frame_execution_thread_cpu_start_ns) /
+                                     1'000'000.0;
+        const double descheduled_ms = std::max(0.0, elapsed - thread_cpu_ms);
+        ++g_manager.perf_replay_thread_cpu_count;
+        g_manager.perf_replay_thread_cpu_ms += thread_cpu_ms;
+        g_manager.perf_replay_thread_cpu_max_ms =
+            std::max(g_manager.perf_replay_thread_cpu_max_ms, thread_cpu_ms);
+        g_manager.perf_replay_descheduled_ms += descheduled_ms;
+        g_manager.perf_replay_descheduled_max_ms =
+            std::max(g_manager.perf_replay_descheduled_max_ms, descheduled_ms);
+      }
       if (IsDetailedResimProfilingEnabled())
       {
         const ResimJitCompileStats jit_now = GetResimJitCompileStats();
@@ -4442,6 +4487,7 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
       g_manager.visible_frame_pacing_pending = true;
     }
     g_manager.frame_execution_start.reset();
+    g_manager.frame_execution_thread_cpu_start_ns.reset();
   }
 
   MaybeLogPerformance(system);
@@ -4802,9 +4848,11 @@ static bool SubmitNetplayReplayInputs()
     gekko_add_local_input(g_manager.session, handle, &wire);
   }
   ++g_manager.netplay_replay_playback_index;
+  g_manager.netplay_replay_frame_rate.store(system.GetVideoInterface().GetTargetRefreshRate(),
+                                            std::memory_order_relaxed);
   ++g_manager.local_input_frame;
   DEBUG_LOG_FMT(CORE, "Netplay Replay: submitted recorded frame {} to GekkoNet ({}/{})", frame,
-                g_manager.netplay_replay_playback_index,
+                g_manager.netplay_replay_playback_index.load(),
                 g_manager.netplay_replay_playback_frames.size());
   return true;
 }

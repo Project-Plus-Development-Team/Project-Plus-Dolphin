@@ -15,7 +15,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -149,6 +151,9 @@ bool InSnapshotDoState();
 
 // True while frames are re-run after a load: host rendering is skipped and their audio dropped.
 bool IsResimulating();
+// Starts the correction batch before its load so the restore and every corrected save share one
+// deterministic CPU/GPU ownership interval.
+void BeginResimulationBatch(Core::System& system);
 void SetResimulating(bool resimulating);
 // Detailed subsystem profiling performs clock reads and aggregation in hot emulation paths.
 // Keep it independent from the lightweight per-frame rollback timing.
@@ -233,6 +238,22 @@ private:
   // `redisplay` shows the snapshot's frame again: true for keyframes, false for rollbacks.
   bool LoadSlot(Core::System& system, s64 frame, bool redisplay);
 
+public:
+  enum class VideoCaptureState : u8
+  {
+    None,
+    Pending,
+    Ready,
+  };
+
+  struct VideoSnapshot
+  {
+    std::atomic<VideoCaptureState> state{VideoCaptureState::None};
+    Common::UniqueBuffer<u8> buffer;
+    std::size_t size = 0;
+  };
+
+private:
   struct Slot
   {
     s64 frame = -1;
@@ -249,6 +270,8 @@ private:
     // Dirty-page snapshot id for MEM1/MEM2/GC ARAM, or 0 when main RAM is copied into mem1/mem2
     // and GC ARAM remains in state.
     u64 page_snapshot_id = 0;
+    bool split_video_state = false;
+    std::shared_ptr<VideoSnapshot> video_snapshot;
   };
 
   Slot* Find(s64 frame);

@@ -13,6 +13,10 @@ class PointerWrap;
 void VideoCommon_DoState(PointerWrap& p,
                          std::array<std::size_t, 18>* rollback_section_ends = nullptr,
                          u8* rollback_layout_base = nullptr);
+void VideoCommon_DoStateRollbackCPU(PointerWrap& p);
+void VideoCommon_DoStateRollbackGPU(PointerWrap& p);
+void VideoCommon_SetSplitRollbackVideoState(bool split);
+bool VideoCommon_UsesSplitRollbackVideoState();
 
 // Orca: skip host rendering on throwaway re-run frames. The GX command stream is still parsed, so
 // registers, TMEM, PE tokens, interrupts and emulated GPU timing match a rendered frame; only

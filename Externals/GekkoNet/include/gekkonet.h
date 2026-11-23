@@ -180,6 +180,14 @@ typedef struct GekkoNetworkStats {
     float jitter;
 } GekkoNetworkStats;
 
+typedef struct GekkoRollbackStats {
+    unsigned int total_count;
+    unsigned int last_frames;
+    float avg_frames;
+    unsigned int max_frames;
+    unsigned int total_stalls;
+} GekkoRollbackStats;
+
 // Public Facing API
 GEKKONET_API bool gekko_create(GekkoSession** session, GekkoSessionType session_type);
 
@@ -210,6 +218,10 @@ GEKKONET_API int gekko_current_frame(GekkoSession* session);
 GEKKONET_API int gekko_last_received_frame(GekkoSession* session, int player);
 
 GEKKONET_API void gekko_network_stats(GekkoSession* session, int player, GekkoNetworkStats* stats);
+
+// copies the rollback stats of the session. total_count is the number of rollbacks so far and the frames are the ones resimulated per rollback.
+// total_stalls is the number of updates which could not advance because inputs were missing.
+GEKKONET_API void gekko_rollback_stats(GekkoSession* session, GekkoRollbackStats* stats);
 
 GEKKONET_API void gekko_network_poll(GekkoSession* session);
 
