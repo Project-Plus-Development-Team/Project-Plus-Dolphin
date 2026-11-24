@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include <windows.h>
 
 #include "Common/Matrix.h"
@@ -96,8 +98,11 @@ private:
 public:
   Core::DeviceRemoval UpdateInput() override;
 
-  KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device, const LPDIRECTINPUTDEVICE8 mo_device);
+  KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device, const LPDIRECTINPUTDEVICE8 mo_device,
+                bool keyboard_uses_foreground, bool mouse_uses_foreground, HWND window);
   ~KeyboardMouse() override;
+
+  void ChangeWindow(HWND hwnd);
 
   std::string GetName() const override;
   std::string GetSource() const override;
@@ -109,6 +114,13 @@ private:
 
   const LPDIRECTINPUTDEVICE8 m_kb_device;
   const LPDIRECTINPUTDEVICE8 m_mo_device;
+  const bool m_keyboard_uses_foreground;
+  const bool m_mouse_uses_foreground;
+  HWND m_window;
+
+  std::mutex m_device_mutex;
+  HRESULT m_last_keyboard_state_result = S_FALSE;
+  u8 m_last_diagnostic_keys = 0;
 
   DWORD m_last_update;
   State m_state_in;

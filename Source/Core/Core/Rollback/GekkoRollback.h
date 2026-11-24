@@ -57,11 +57,16 @@ struct GekkoSessionOptions
   bool native_stress = false;
   u32 stress_interval = 1;
   bool compare_confirmed_ram = false;
+  // Sparse peer checkpoint hashes for live race/desync testing. Unlike full RAM verification this
+  // does not verify restores, track host writes, dump memory, or hash every saved frame.
+  bool realtime_desync_check = false;
   bool remote_ram_match = false;
   bool compare_confirmed_video = false;
   bool stop_ram_compare_on_mismatch = false;
   bool deep_logging = false;
   bool coarse_fifo_timing = false;
+  // Test-only session throttle bypass. Managed production tickets omit this field.
+  bool unthrottled_test = false;
   bool late_vi_guard = true;
   FrameBoundary frame_boundary = FrameBoundary::VIPreSIPoll;
   bool tracked_bitmap_clear = true;

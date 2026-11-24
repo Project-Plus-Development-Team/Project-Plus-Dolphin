@@ -57,19 +57,59 @@ public:
 
   Gen::FixupBranch CheckIfSafeAddress(const Gen::OpArg& reg_value, Gen::X64Reg reg_addr,
                                       BitSet32 registers_in_use);
+  enum class DirtyMarkAction : u8
+  {
+    Normal,
+    Skip,
+    Span,
+  };
+
+  struct DirtyMarkPlan
+  {
+    DirtyMarkAction action = DirtyMarkAction::Normal;
+    s32 span_lo = 0;
+    s32 span_hi = 0;
+  };
+
+  void ResetDirtyMarkBlockState()
+  {
+    m_pending_dirty_mark_plan = {};
+    m_pending_dirty_mark_gpr = -1;
+    m_dirty_epoch_emitted = {};
+  }
+  void ClearPendingDirtyMarkPlan()
+  {
+    m_pending_dirty_mark_plan = {};
+    m_pending_dirty_mark_gpr = -1;
+  }
+  void SetPendingDirtyMarkPlan(int gpr_base, DirtyMarkPlan plan)
+  {
+    m_pending_dirty_mark_gpr = gpr_base;
+    m_pending_dirty_mark_plan = plan;
+  }
+  void ClearDirtyEpochEmitted(int gpr_base)
+  {
+    if (gpr_base >= 0 && gpr_base < 32)
+      m_dirty_epoch_emitted[gpr_base] = false;
+  }
+  void ClearAllDirtyEpochsEmitted() { m_dirty_epoch_emitted = {}; }
+
   // Marks the guest page of reg_addr + offset dirty for rollback (Core/Rollback/DirtyBitmap.h).
   // Every guest RAM store the JIT emits must call this.
   void EmitJITDirtyBitmapUpdate(Gen::X64Reg reg_addr, s32 offset, u32 size = 1,
                                 BitSet32 registers_to_preserve = {});
+  // Marks the endpoint pages of [reg_addr + span_lo, reg_addr + span_hi] (0 <= span_hi - span_lo < 512).
+  void EmitJITDirtyBitmapSpan(Gen::X64Reg reg_addr, s32 span_lo, s32 span_hi,
+                              BitSet32 registers_to_preserve = {});
   // Constant addresses need no runtime page calculation or register save/restore.
   void EmitJITDirtyBitmapUpdate(u32 address, u32 size, Gen::X64Reg value_reg);
   // these return the address of the MOV, for backpatching
   void UnsafeWriteRegToReg(Gen::OpArg reg_value, Gen::X64Reg reg_addr, int accessSize,
                            s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr,
-                           BitSet32 registers_in_use = {});
+                           BitSet32 registers_in_use = {}, bool skip_dirty_mark = false);
   void UnsafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize,
                            s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr,
-                           BitSet32 registers_in_use = {});
+                           BitSet32 registers_in_use = {}, bool skip_dirty_mark = false);
 
   bool UnsafeLoadToReg(Gen::X64Reg reg_value, Gen::OpArg opAddress, int accessSize, s32 offset,
                        bool signExtend, Gen::MovInfo* info = nullptr);
@@ -151,4 +191,8 @@ protected:
 
   std::unordered_map<u8*, TrampolineInfo> m_back_patch_info;
   std::unordered_map<u8*, u8*> m_exception_handler_at_loc;
+
+  DirtyMarkPlan m_pending_dirty_mark_plan{};
+  int m_pending_dirty_mark_gpr = -1;
+  BitSet32 m_dirty_epoch_emitted{};
 };

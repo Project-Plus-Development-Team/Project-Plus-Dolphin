@@ -276,6 +276,21 @@ void Initialize()
 void LoadConfig()
 {
   s_config.LoadConfig();
+
+  // A Hotkeys.ini with mappings but no Device entry is valid legacy Dolphin configuration.
+  // InputConfig preserves those mappings, but without a default device none of their expressions
+  // can resolve. Use ControllerInterface's normal default device, just as LoadDefaults does for a
+  // newly created Hotkeys.ini.
+  auto* hotkey_manager = static_cast<HotkeyManager*>(s_config.GetController(0));
+  if (hotkey_manager->GetDefaultDevice().ToString().empty())
+  {
+    const std::string& default_device = g_controller_interface.GetDefaultDeviceString();
+    if (!default_device.empty())
+    {
+      hotkey_manager->SetDefaultDevice(default_device);
+      hotkey_manager->UpdateReferences(g_controller_interface);
+    }
+  }
 }
 
 ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group)

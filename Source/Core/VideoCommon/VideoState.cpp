@@ -24,10 +24,10 @@
 #include "VideoCommon/VertexLoaderManager.h"
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VertexShaderManager.h"
+#include "VideoCommon/VideoBackendBase.h"
 #include "VideoCommon/Widescreen.h"
 #include "VideoCommon/XFMemory.h"
 #include "VideoCommon/XFStateManager.h"
-#include "VideoCommon/VideoBackendBase.h"
 
 #include <atomic>
 #include "Common/Logging/Log.h"
@@ -37,6 +37,7 @@ static std::atomic<bool> s_skip_present{false};
 static std::atomic<bool> s_rollback_snapshot{false};
 static std::atomic<bool> s_snapshot_redisplays{false};
 static std::atomic<bool> s_split_rollback_video_state{false};
+static thread_local int s_fifo_decode_skip_render = -1;
 
 void VideoCommon_SetSplitRollbackVideoState(bool split)
 {
@@ -59,10 +60,10 @@ void VideoCommon_DoStateRollbackCPU(PointerWrap& p)
   p.DoMarker("PixelEngine rollback CPU");
 }
 
-void VideoCommon_DoStateRollbackGPU(PointerWrap& p)
+void VideoCommon_DoStateRollbackGPU(PointerWrap& p, bool external_tmem, bool skip_backend_reload)
 {
   auto& system = Core::System::GetInstance();
-  if (p.IsReadMode())
+  if (p.IsReadMode() && !skip_backend_reload)
     g_vertex_manager->Flush();
 
   p.Do(bpmem);
@@ -71,7 +72,12 @@ void VideoCommon_DoStateRollbackGPU(PointerWrap& p)
   p.DoMarker("CP Memory rollback GPU");
   p.Do(xfmem);
   p.DoMarker("XF Memory rollback GPU");
-  p.DoArray(s_tex_mem);
+  if (!external_tmem)
+  {
+    p.DoArray(s_tex_mem);
+    if (p.IsReadMode())
+      TexDecoder_MarkAllTmemDirty();
+  }
   p.DoMarker("texMem rollback GPU");
   TMEM::DoState(p);
   p.DoMarker("TMEM rollback GPU");
@@ -90,10 +96,19 @@ void VideoCommon_DoStateRollbackGPU(PointerWrap& p)
 
   if (p.IsReadMode())
   {
+    // The queued capture drains the GPU exactly to the CPU preprocessing boundary. Both parsers
+    // therefore resume from the same decoded CP state, matching Dolphin's synchronized savestate
+    // invariant.
     CopyPreprocessCPStateFromMain();
-    BPReload();
+    if (!skip_backend_reload)
+      BPReload();
     VertexLoaderManager::MarkAllDirty();
   }
+
+#ifdef __APPLE__
+  if (!p.IsMeasureMode() && !skip_backend_reload)
+    g_gfx->Flush();
+#endif
 }
 
 void VideoCommon_SetRollbackSnapshot(bool snapshot)
@@ -123,9 +138,26 @@ void VideoCommon_SetSkipRender(bool skip)
   s_skip_render.store(skip, std::memory_order_relaxed);
 }
 
+void VideoCommon_SetSkipPresent(bool skip)
+{
+  s_skip_present.store(skip, std::memory_order_relaxed);
+}
+
 bool VideoCommon_IsSkippingRender()
 {
+  if (s_fifo_decode_skip_render >= 0)
+    return s_fifo_decode_skip_render != 0;
   return s_skip_render.load(std::memory_order_relaxed);
+}
+
+void VideoCommon_SetFifoDecodeSkipRender(bool skip)
+{
+  s_fifo_decode_skip_render = skip ? 1 : 0;
+}
+
+void VideoCommon_ClearFifoDecodeSkipRender()
+{
+  s_fifo_decode_skip_render = -1;
 }
 
 bool VideoCommon_IsSkippingPresent()
@@ -176,6 +208,8 @@ void VideoCommon_DoState(PointerWrap& p, std::array<std::size_t, 18>* rollback_s
 
   // Texture decoder
   p.DoArray(s_tex_mem);
+  if (p.IsReadMode())
+    TexDecoder_MarkAllTmemDirty();
   p.DoMarker("texMem");
   note_section_end(3);
 

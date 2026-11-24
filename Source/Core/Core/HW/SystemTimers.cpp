@@ -141,7 +141,7 @@ void SystemTimersManager::VICallback(Core::System& system, u64 userdata, s64 cyc
   {
     // JIT blocks can overrun a timing event by the remainder of the current block. Leave a
     // conservative guard, then interpret only the short tail instead of the entire half-line.
-    constexpr s64 GUARD_TICKS = 4096;
+    constexpr s64 GUARD_TICKS = 1024;
     const s64 guard_delay = std::max<s64>(0, half_line_ticks - GUARD_TICKS - cycles_late);
     core_timing.ScheduleEvent(guard_delay,
                               system.GetSystemTimers().m_event_type_rollback_vi_guard);

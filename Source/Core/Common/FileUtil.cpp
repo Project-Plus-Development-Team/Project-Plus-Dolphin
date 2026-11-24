@@ -304,20 +304,21 @@ static void FSyncPath(const char* path)
 
 bool RenameSync(const std::string& srcFilename, const std::string& destFilename)
 {
-  if (!Rename(srcFilename, destFilename))
-    return false;
 #ifdef _WIN32
-  int fd = -1;
-  // XXX is this really needed?
-  errno_t err = _wsopen_s(&fd, UTF8ToWString(srcFilename).c_str(), _O_RDONLY, _SH_DENYNO,
-                          _S_IREAD | _S_IWRITE);
-  if (!err && fd >= 0)
+  // std::filesystem::rename cannot replace an existing destination on Windows. Atomic writers
+  // commit over the previous file, so use the native replace operation and flush the rename.
+  const std::wstring src = UTF8ToWString(srcFilename);
+  const std::wstring dest = UTF8ToWString(destFilename);
+  if (!MoveFileExW(src.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
   {
-    if (_commit(fd) != 0)
-      ERROR_LOG_FMT(COMMON, "{} sync failed on {}: {}", __func__, srcFilename, err);
-    close(fd);
+    const std::error_code error(static_cast<int>(GetLastError()), std::system_category());
+    ERROR_LOG_FMT(COMMON, "{} failed: {} --> {}: {}", __func__, srcFilename, destFilename,
+                  error.message());
+    return false;
   }
 #else
+  if (!Rename(srcFilename, destFilename))
+    return false;
   char* path = strdup(srcFilename.c_str());
   FSyncPath(path);
   FSyncPath(dirname(path));

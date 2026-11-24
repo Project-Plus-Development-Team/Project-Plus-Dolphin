@@ -192,6 +192,11 @@ struct PowerPCState
   InstructionCache iCache;
   Cache dCache;
 
+  // Rollback JIT dirty-page bitmap backing storage (512 MB / 512 B + 1 guard byte = ~1 MB).
+  // Kept at the end of PowerPCState so x86-64 JIT code can address it directly via RBP (RPPCSTATE)
+  // + index + disp32 without touching RSCRATCH2 or emitting a 10-byte 64-bit immediate.
+  alignas(64) std::array<u8, (512ULL * 1024 * 1024) / 512 + 1> rollback_dirty_entries{};
+
   void UpdateCR1()
   {
     cr.SetField(1, (fpscr.FX << 3) | (fpscr.FEX << 2) | (fpscr.VX << 1) | fpscr.OX);

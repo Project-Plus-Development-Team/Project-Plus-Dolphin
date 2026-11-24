@@ -205,10 +205,18 @@ static void SeedBundledBrawlSave(FS::FileSystem* fs)
 
   const auto bundled_fs =
       std::make_unique<FS::HostFileSystem>(File::GetSysDirectory() + NETPLAY_SAVE_DIR);
-  if (CopySave(bundled_fs.get(), fs, BRAWL_TITLE_ID))
-    NOTICE_LOG_FMT(CORE, "Wii Save Init: seeded the NAND with the bundled Brawl save");
-  else
+  if (!CopySave(bundled_fs.get(), fs, BRAWL_TITLE_ID))
+  {
     WARN_LOG_FMT(CORE, "Wii Save Init: could not seed the NAND with the bundled Brawl save");
+    return;
+  }
+  NOTICE_LOG_FMT(CORE, "Wii Save Init: seeded the NAND with the bundled Brawl save");
+
+  // The bundled save's filelist.dat, which Brawl never uses, puts the save one cluster over Brawl's
+  // 1024-cluster save quota. Brawl then cannot rewrite its banner and loses the save. NetPlay and
+  // replays keep the file, because they start from the bundled save unchanged.
+  fs->Delete(IOS::PID_KERNEL, IOS::PID_KERNEL,
+             Common::GetTitleDataPath(BRAWL_TITLE_ID) + "/filelist.dat");
 }
 
 static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,

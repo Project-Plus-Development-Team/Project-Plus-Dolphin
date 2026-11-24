@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "Common/CommonTypes.h"
 
@@ -39,7 +40,23 @@ struct alignas(64) JITDirtyBitmap
   // Read while compiling a JIT block. Full-scan benchmark mode disables emission of the dirty
   // update entirely, then invalidates existing blocks so replay execution has no tracking cost.
   std::atomic<u8> emit_updates{1};
-  uint8_t entries[ENTRY_COUNT];
+  // Backing storage pointer. PowerPCManager binds this to PowerPCState::rollback_dirty_entries so
+  // x86-64 JIT code can address dirty-page bytes directly via [RPPCSTATE + index + disp32] without
+  // loading a 64-bit base pointer into a scratch register. Falls back to fallback_entries for
+  // standalone/test uses before PowerPCManager initializes.
+  uint8_t* entries = fallback_entries;
+  // Trailing guard byte lets the JIT conservatively mark page and page+1 with one 16-bit store
+  // for unaligned stores without a bounds check.
+  uint8_t fallback_entries[ENTRY_COUNT + 1]{};
+
+  void BindEntriesStorage(uint8_t* storage)
+  {
+    if (!storage || storage == entries)
+      return;
+    std::memcpy(storage, entries, ENTRY_COUNT + 1);
+    entries = storage;
+    std::atomic_thread_fence(std::memory_order_release);
+  }
 
   static JITDirtyBitmap& Get()
   {
@@ -72,8 +89,8 @@ struct alignas(64) JITDirtyBitmap
   void Clear() { ClearRange(0, ENTRY_COUNT); }
   void ClearRange(uint32_t first_page, uint32_t page_count)
   {
-    for (std::size_t page = first_page; page < first_page + page_count; ++page)
-      std::atomic_ref<u8>(entries[page]).store(0, std::memory_order_release);
+    std::memset(entries + first_page, 0, page_count);
+    std::atomic_thread_fence(std::memory_order_release);
   }
 };
 

@@ -324,6 +324,7 @@ private:
     u32 input_delay_reduction = 2;
     std::string input_delay_mode = "safe";
     bool compare_confirmed_ram = false;
+    bool realtime_desync_check = false;
     bool remote_ram_match = false;
     bool compare_confirmed_video = false;
     bool stop_ram_compare_on_mismatch = false;
@@ -331,6 +332,7 @@ private:
     bool enable_netplay_replays = false;
     bool netplay_replay_recording_started = false;
     bool coarse_fifo_timing = false;
+    bool unthrottled_test = false;
     bool late_vi_guard = true;
     bool latency_sampling_started = false;
     u32 ready_poll_count = 0;

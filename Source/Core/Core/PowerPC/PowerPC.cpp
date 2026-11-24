@@ -28,6 +28,7 @@
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
+#include "Core/Rollback/DirtyBitmap.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
@@ -64,6 +65,9 @@ PowerPCManager::PowerPCManager(Core::System& system)
     : m_breakpoints(system), m_memchecks(system), m_debug_interface(system, m_symbol_db),
       m_system(system)
 {
+  static_assert(sizeof(m_ppc_state.rollback_dirty_entries) ==
+                Rollback::JITDirtyBitmap::ENTRY_COUNT + 1);
+  Rollback::JITDirtyBitmap::Get().BindEntriesStorage(m_ppc_state.rollback_dirty_entries.data());
 }
 
 PowerPCManager::~PowerPCManager() = default;
