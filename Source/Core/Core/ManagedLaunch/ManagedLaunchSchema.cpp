@@ -4,8 +4,8 @@
 #include "Core/ManagedLaunch/ManagedLaunchSchema.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cctype>
+#include <cmath>
 #include <initializer_list>
 #include <string_view>
 #include <tuple>
@@ -61,13 +61,26 @@ bool HasControllerType(const picojson::object& object, std::string_view name)
 ValidationResult ValidateOptionalTypes(const picojson::object& ticket)
 {
   static const std::unordered_set<std::string> string_fields{
-      "brawl_iso_path",       "project_plus_sd_path", "sd_card_path",
-      "game_path",            "game_id",              "status_path",
-      "replay_output_path",   "replay_input_path",     "replay_path",
-      "gecko_codes_path",     "wii_save_data_bin_path", "video_backend",
-      "gamecube_memory_card_path", "wii_nand_path",
-      "session_fingerprint",  "base_disc_path",       "replay_game_name",
-      "controller_tag",       "controller_profile",     "controller_type",
+      "brawl_iso_path",
+      "project_plus_sd_path",
+      "sd_card_path",
+      "game_path",
+      "game_id",
+      "status_path",
+      "replay_output_path",
+      "replay_input_path",
+      "replay_path",
+      "gecko_codes_path",
+      "wii_save_data_bin_path",
+      "video_backend",
+      "gamecube_memory_card_path",
+      "wii_nand_path",
+      "session_fingerprint",
+      "base_disc_path",
+      "replay_game_name",
+      "controller_tag",
+      "controller_profile",
+      "controller_type",
   };
   static const std::unordered_set<std::string> bool_fields{
       "stress_test",
@@ -80,6 +93,7 @@ ValidationResult ValidateOptionalTypes(const picojson::object& ticket)
       "parallel_dirty_compare",
       "tracked_bitmap_clear",
       "compare_confirmed_ram",
+      "realtime_desync_check",
       "remote_ram_match",
       "compare_confirmed_video",
       "stop_ram_compare_on_mismatch",
@@ -87,6 +101,7 @@ ValidationResult ValidateOptionalTypes(const picojson::object& ticket)
       "enable_netplay_replays",
       "coarse_fifo_timing",
       "late_vi_guard",
+      "unthrottled_test",
       "save_replays",
       "start_fullscreen",
   };
@@ -118,9 +133,9 @@ ValidationResult ValidatePlayers(const picojson::value& value, int local_seat)
     if (!player_value.is<picojson::object>())
       return Invalid("Every player entry must be an object");
     const picojson::object& player = player_value.get<picojson::object>();
-    static const std::unordered_set<std::string> allowed{
-        "player_id", "display_name", "seat", "controller_type", "controller_tag",
-        "controller_profile"};
+    static const std::unordered_set<std::string> allowed{"player_id",      "display_name",
+                                                         "seat",           "controller_type",
+                                                         "controller_tag", "controller_profile"};
     for (const auto& [name, unused] : player)
     {
       if (!allowed.contains(name))
@@ -155,22 +170,67 @@ ValidationResult ValidateTicket(const picojson::value& root)
   if (!root.is<picojson::object>())
     return Invalid("Managed launch ticket must be a JSON object");
   const picojson::object& ticket = root.get<picojson::object>();
-  static const std::unordered_set<std::string> allowed_fields{
-      "schema_version", "mode", "match_id", "player_id", "seat", "players",
-      "rendezvous_addr", "rendezvous_token", "expires_at", "test_solo", "game",
-      "input_delay_mode", "input_delay_override", "rollback_window_override",
-      "enable_deep_logging", "enable_netplay_replays", "enable_random_inputs",
-      "remote_ram_match", "aspect_ratio", "video_backend", "internal_resolution",
-      "frame_boundary", "gecko_codes_path", "wii_save_data_bin_path",
-      "disable_project_plus_music", "brawl_iso_path", "project_plus_sd_path", "sd_card_path",
-      "game_path", "game_id", "game_revision", "game_platform", "status_path",
-      "replay_output_path", "replay_input_path", "replay_path", "stress_test",
-      "simulate_remote_p2", "native_stress", "stress_interval", "full_scan_benchmark",
-      "full_scan_keep_tracking", "parallel_dirty_compare", "tracked_bitmap_clear",
-      "compare_confirmed_ram", "compare_confirmed_video", "stop_ram_compare_on_mismatch",
-      "coarse_fifo_timing", "late_vi_guard", "save_replays", "start_fullscreen",
-      "gamecube_memory_card_path", "wii_nand_path", "session_fingerprint", "base_disc_path",
-      "replay_game_name", "controller_tag", "controller_profile", "controller_type"};
+  static const std::unordered_set<std::string> allowed_fields{"schema_version",
+                                                              "mode",
+                                                              "match_id",
+                                                              "player_id",
+                                                              "seat",
+                                                              "players",
+                                                              "rendezvous_addr",
+                                                              "rendezvous_token",
+                                                              "expires_at",
+                                                              "test_solo",
+                                                              "game",
+                                                              "input_delay_mode",
+                                                              "input_delay_override",
+                                                              "rollback_window_override",
+                                                              "enable_deep_logging",
+                                                              "enable_netplay_replays",
+                                                              "enable_random_inputs",
+                                                              "remote_ram_match",
+                                                              "aspect_ratio",
+                                                              "video_backend",
+                                                              "internal_resolution",
+                                                              "frame_boundary",
+                                                              "gecko_codes_path",
+                                                              "wii_save_data_bin_path",
+                                                              "disable_project_plus_music",
+                                                              "brawl_iso_path",
+                                                              "project_plus_sd_path",
+                                                              "sd_card_path",
+                                                              "game_path",
+                                                              "game_id",
+                                                              "game_revision",
+                                                              "game_platform",
+                                                              "status_path",
+                                                              "replay_output_path",
+                                                              "replay_input_path",
+                                                              "replay_path",
+                                                              "stress_test",
+                                                              "simulate_remote_p2",
+                                                              "native_stress",
+                                                              "stress_interval",
+                                                              "full_scan_benchmark",
+                                                              "full_scan_keep_tracking",
+                                                              "parallel_dirty_compare",
+                                                              "tracked_bitmap_clear",
+                                                              "compare_confirmed_ram",
+                                                              "realtime_desync_check",
+                                                              "compare_confirmed_video",
+                                                              "stop_ram_compare_on_mismatch",
+                                                              "coarse_fifo_timing",
+                                                              "late_vi_guard",
+                                                              "unthrottled_test",
+                                                              "save_replays",
+                                                              "start_fullscreen",
+                                                              "gamecube_memory_card_path",
+                                                              "wii_nand_path",
+                                                              "session_fingerprint",
+                                                              "base_disc_path",
+                                                              "replay_game_name",
+                                                              "controller_tag",
+                                                              "controller_profile",
+                                                              "controller_type"};
   for (const auto& [name, unused] : ticket)
   {
     if (!allowed_fields.contains(name))
@@ -231,8 +291,8 @@ ValidationResult ValidateTicket(const picojson::value& root)
     }
     if (!ticket.contains("players"))
       return Invalid("The player roster is missing");
-    if (const ValidationResult result =
-            ValidatePlayers(ticket.at("players"), static_cast<int>(ticket.at("seat").get<double>()));
+    if (const ValidationResult result = ValidatePlayers(
+            ticket.at("players"), static_cast<int>(ticket.at("seat").get<double>()));
         !result)
     {
       return result;
@@ -251,8 +311,8 @@ ValidationResult ValidateTicket(const picojson::value& root)
         ticket.contains("native_stress") && ticket.at("native_stress").get<bool>();
     const bool simulated_peer =
         ticket.contains("simulate_remote_p2") && ticket.at("simulate_remote_p2").get<bool>();
-    if ((native_stress || simulated_peer) && (player_count != 1 ||
-                                               ticket.at("seat").get<double>() != 1.0))
+    if ((native_stress || simulated_peer) &&
+        (player_count != 1 || ticket.at("seat").get<double>() != 1.0))
       return Invalid("Solo rollback diagnostics require a one-player seat-one roster");
     if (native_stress && (!stress || simulated_peer))
       return Invalid("Native rollback stress settings are inconsistent");
@@ -265,8 +325,7 @@ ValidationResult ValidateTicket(const picojson::value& root)
         !HasInteger(ticket, "game_revision", 0, 65535) ||
         !HasString(ticket, "brawl_iso_path", true) ||
         !HasString(ticket, "project_plus_sd_path", true) ||
-        !HasString(ticket, "sd_card_path", true) ||
-        !HasString(ticket, "base_disc_path", true) ||
+        !HasString(ticket, "sd_card_path", true) || !HasString(ticket, "base_disc_path", true) ||
         !HasString(ticket, "gecko_codes_path", true) ||
         !HasString(ticket, "wii_save_data_bin_path", true) ||
         !HasString(ticket, "replay_game_name", true) ||
@@ -312,12 +371,10 @@ ValidationResult ValidateTicket(const picojson::value& root)
         !HasString(ticket, "wii_save_data_bin_path", true) ||
         !HasString(ticket, "replay_game_name", true) ||
         !HasString(ticket, "controller_tag", true) ||
-        !HasString(ticket, "controller_profile", true) ||
-        !HasString(ticket, "replay_path") || !HasInteger(ticket, "aspect_ratio", 0, 5) ||
-        !HasString(ticket, "video_backend") ||
+        !HasString(ticket, "controller_profile", true) || !HasString(ticket, "replay_path") ||
+        !HasInteger(ticket, "aspect_ratio", 0, 5) || !HasString(ticket, "video_backend") ||
         !HasInteger(ticket, "internal_resolution", 1, 12) ||
-        !HasBool(ticket, "disable_project_plus_music") ||
-        !HasBool(ticket, "start_fullscreen") ||
+        !HasBool(ticket, "disable_project_plus_music") || !HasBool(ticket, "start_fullscreen") ||
         !HasString(ticket, "gamecube_memory_card_path", true) ||
         !HasString(ticket, "wii_nand_path", true) || !HasBool(ticket, "save_replays"))
     {
@@ -346,7 +403,7 @@ ValidationResult ValidateTicket(const picojson::value& root)
   }
 
   const auto validate_optional_integer = [&ticket](std::string_view name, double minimum,
-                                                    double maximum) -> ValidationResult {
+                                                   double maximum) -> ValidationResult {
     const auto it = ticket.find(std::string{name});
     if (it != ticket.end() && !IsInteger(it->second, minimum, maximum))
       return Invalid("Field '" + std::string{name} + "' is not a valid integer");
@@ -354,9 +411,8 @@ ValidationResult ValidateTicket(const picojson::value& root)
   };
   for (const auto& [name, minimum, maximum] :
        {std::tuple{"input_delay_override", 0.0, 60.0},
-        std::tuple{"rollback_window_override", 1.0, 10.0},
-        std::tuple{"frame_boundary", 0.0, 5.0}, std::tuple{"aspect_ratio", 0.0, 5.0},
-        std::tuple{"internal_resolution", 1.0, 12.0},
+        std::tuple{"rollback_window_override", 1.0, 10.0}, std::tuple{"frame_boundary", 0.0, 5.0},
+        std::tuple{"aspect_ratio", 0.0, 5.0}, std::tuple{"internal_resolution", 1.0, 12.0},
         std::tuple{"game_revision", 0.0, 65535.0}, std::tuple{"game_platform", 0.0, 255.0},
         std::tuple{"stress_interval", 1.0, 600.0}})
   {
@@ -393,7 +449,8 @@ std::string NormalizedSummary(const picojson::value& root)
     return std::to_string(static_cast<int>(it->second.get<double>()));
   };
   size_t player_count = 0;
-  if (const auto it = ticket.find("players"); it != ticket.end() && it->second.is<picojson::array>())
+  if (const auto it = ticket.find("players");
+      it != ticket.end() && it->second.is<picojson::array>())
     player_count = it->second.get<picojson::array>().size();
 
   return "schema=1 mode=" + string_value("mode") + " game=" + string_value("game") +

@@ -3,6 +3,7 @@
 
 #include "VideoCommon/AsyncRequests.h"
 
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 #include "VideoCommon/Fifo.h"
@@ -35,10 +36,11 @@ void AsyncRequests::QueueEvent(Event&& event, bool blocking)
   m_queue.Push(std::move(event));
 
   auto& system = Core::System::GetInstance();
-  if (blocking)
-    system.GetFifo().WakeGpuForBlockingRequest();
-  else
+  // Do not call RunGpu() while a whole-machine snapshot is being saved or loaded: RunGpu() would
+  // schedule SyncGPUCallback when syncing is suspended, adding an event the snapshot did not have.
+  if (!blocking && !Rollback::InSnapshotDoState())
     system.GetFifo().RunGpu();
+  system.GetFifo().WakeGpuThread();
 }
 
 void AsyncRequests::WaitForEmptyQueue()

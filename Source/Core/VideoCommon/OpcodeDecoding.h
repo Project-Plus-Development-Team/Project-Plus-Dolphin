@@ -280,6 +280,7 @@ DOLPHIN_FORCE_INLINE u32 Run(const u8* data, u32 available,
 
 template <bool is_preprocess = false>
 u8* RunFifo(DataReader src, u32* cycles);
+u8* RunFifoSkipRender(DataReader src);
 
 }  // namespace OpcodeDecoder
 

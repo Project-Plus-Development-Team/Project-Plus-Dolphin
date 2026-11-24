@@ -38,6 +38,8 @@ inline void YieldCPU()
 }
 
 void SetCurrentThreadName(const char* name);
+void PreferPerformanceCoresForCurrentThread();
+int GetCurrentProcessorIndex();
 
 #ifndef _WIN32
 // Returns the lowest address of the stack and the size of the stack

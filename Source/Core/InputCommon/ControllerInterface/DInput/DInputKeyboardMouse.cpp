@@ -5,6 +5,7 @@
 
 #include <algorithm>
 
+#include "Common/HRWrap.h"
 #include "Common/Logging/Log.h"
 
 #include "Core/Core.h"
@@ -59,6 +60,7 @@ static const struct
 // Prevent duplicate keyboard/mouse devices. Modified by more threads.
 static bool s_keyboard_mouse_exists;
 static HWND s_hwnd;
+static KeyboardMouse* s_keyboard_mouse;
 
 void InitKeyboardMouse(IDirectInput8* const idi8, HWND hwnd)
 {
@@ -75,34 +77,86 @@ void InitKeyboardMouse(IDirectInput8* const idi8, HWND hwnd)
   LPDIRECTINPUTDEVICE8 kb_device = nullptr;
   LPDIRECTINPUTDEVICE8 mo_device = nullptr;
 
+  auto check = [hwnd](HRESULT result, std::string_view operation) {
+    if (FAILED(result))
+      ERROR_LOG_FMT(CONTROLLERINTERFACE, "KeyboardMouse {} failed (hwnd={}): {}", operation,
+                    static_cast<void*>(hwnd), Common::HRWrap(result));
+    return SUCCEEDED(result);
+  };
+
+  auto set_cooperative_level = [hwnd, &check](LPDIRECTINPUTDEVICE8 device,
+                                               std::string_view device_name,
+                                               bool* uses_foreground) {
+    *uses_foreground = false;
+    HRESULT result =
+        device->SetCooperativeLevel(nullptr, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE);
+    if (SUCCEEDED(result))
+      return true;
+
+    // Some Windows configurations return E_NOTIMPL for background keyboard input. Dolphin's
+    // normal hotkeys already require render-window focus by default, so use the documented
+    // foreground mode with the owning top-level window on those systems.
+    if (result == E_NOTIMPL && hwnd)
+    {
+      HWND root_window = GetAncestor(hwnd, GA_ROOT);
+      if (!root_window)
+        root_window = hwnd;
+      result =
+          device->SetCooperativeLevel(root_window, DISCL_FOREGROUND | DISCL_NONEXCLUSIVE);
+      if (SUCCEEDED(result))
+      {
+        *uses_foreground = true;
+        NOTICE_LOG_FMT(CONTROLLERINTERFACE,
+                       "KeyboardMouse {} is using foreground DirectInput mode", device_name);
+        return true;
+      }
+    }
+
+    return check(result, fmt::format("SetCooperativeLevel({})", device_name));
+  };
+
   // These are "virtual" system devices, so they are always there even if we have no physical
-  // mouse and keyboard plugged into the computer
-  if (SUCCEEDED(idi8->CreateDevice(GUID_SysKeyboard, &kb_device, nullptr)) &&
-      SUCCEEDED(kb_device->SetDataFormat(&c_dfDIKeyboard)) &&
-      SUCCEEDED(kb_device->SetCooperativeLevel(nullptr, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)) &&
-      SUCCEEDED(idi8->CreateDevice(GUID_SysMouse, &mo_device, nullptr)) &&
-      SUCCEEDED(mo_device->SetDataFormat(&c_dfDIMouse2)) &&
-      SUCCEEDED(mo_device->SetCooperativeLevel(nullptr, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)))
+  // mouse and keyboard plugged into the computer.
+  bool keyboard_uses_foreground = false;
+  const bool keyboard_ready =
+      check(idi8->CreateDevice(GUID_SysKeyboard, &kb_device, nullptr),
+            "CreateDevice(keyboard)") &&
+      check(kb_device->SetDataFormat(&c_dfDIKeyboard), "SetDataFormat(keyboard)") &&
+      set_cooperative_level(kb_device, "keyboard", &keyboard_uses_foreground);
+  if (!keyboard_ready)
   {
-    g_controller_interface.AddDevice(std::make_shared<KeyboardMouse>(kb_device, mo_device));
+    if (kb_device)
+      kb_device->Release();
     return;
   }
 
-  ERROR_LOG_FMT(CONTROLLERINTERFACE, "KeyboardMouse device failed to be created");
-
-  if (kb_device)
-    kb_device->Release();
-  if (mo_device)
+  bool mouse_uses_foreground = false;
+  const bool mouse_ready =
+      check(idi8->CreateDevice(GUID_SysMouse, &mo_device, nullptr), "CreateDevice(mouse)") &&
+      check(mo_device->SetDataFormat(&c_dfDIMouse2), "SetDataFormat(mouse)") &&
+      set_cooperative_level(mo_device, "mouse", &mouse_uses_foreground);
+  if (!mouse_ready && mo_device)
+  {
     mo_device->Release();
+    mo_device = nullptr;
+    WARN_LOG_FMT(CONTROLLERINTERFACE,
+                 "DirectInput mouse is unavailable; keeping keyboard input active");
+  }
+
+  g_controller_interface.AddDevice(std::make_shared<KeyboardMouse>(
+      kb_device, mo_device, keyboard_uses_foreground, mouse_uses_foreground, hwnd));
 }
 
 void SetKeyboardMouseWindow(HWND hwnd)
 {
   s_hwnd = hwnd;
+  if (s_keyboard_mouse)
+    s_keyboard_mouse->ChangeWindow(hwnd);
 }
 
 KeyboardMouse::~KeyboardMouse()
 {
+  s_keyboard_mouse = nullptr;
   s_keyboard_mouse_exists = false;
 
   // Independently of the order in which we do these, if we put a breakpoint on Unacquire() (or in
@@ -113,20 +167,27 @@ KeyboardMouse::~KeyboardMouse()
   // kb
   m_kb_device->Unacquire();
   m_kb_device->Release();
-  // mouse
-  m_mo_device->Unacquire();
-  m_mo_device->Release();
+  if (m_mo_device)
+  {
+    m_mo_device->Unacquire();
+    m_mo_device->Release();
+  }
 }
 
 KeyboardMouse::KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device,
-                             const LPDIRECTINPUTDEVICE8 mo_device)
-    : m_kb_device(kb_device), m_mo_device(mo_device), m_last_update(GetTickCount()), m_state_in()
+                             const LPDIRECTINPUTDEVICE8 mo_device,
+                             bool keyboard_uses_foreground, bool mouse_uses_foreground, HWND window)
+    : m_kb_device(kb_device), m_mo_device(mo_device),
+      m_keyboard_uses_foreground(keyboard_uses_foreground),
+      m_mouse_uses_foreground(mouse_uses_foreground), m_window(window),
+      m_last_update(GetTickCount()), m_state_in()
 {
+  s_keyboard_mouse = this;
   s_keyboard_mouse_exists = true;
 
   if (FAILED(m_kb_device->Acquire()))
     WARN_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to acquire. We'll retry later");
-  if (FAILED(m_mo_device->Acquire()))
+  if (m_mo_device && FAILED(m_mo_device->Acquire()))
     WARN_LOG_FMT(CONTROLLERINTERFACE, "Mouse device failed to acquire. We'll retry later");
 
   // KEYBOARD
@@ -139,34 +200,62 @@ KeyboardMouse::KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device,
   AddCombinedInput("Shift", {"LSHIFT", "RSHIFT"});
   AddCombinedInput("Ctrl", {"LCONTROL", "RCONTROL"});
 
-  // MOUSE
-  DIDEVCAPS mouse_caps = {};
-  mouse_caps.dwSize = sizeof(mouse_caps);
-  m_mo_device->GetCapabilities(&mouse_caps);
-  // mouse buttons
-  // We don't use caps here due to reporting inconsistencies
-  for (u8 i = 0; i < std::size(m_state_in.mouse.rgbButtons); ++i)
-    AddInput(new Button(i, m_state_in.mouse.rgbButtons[i]));
-  // mouse axes
-  for (unsigned int i = 0; i < mouse_caps.dwAxes; ++i)
+  if (m_mo_device)
   {
-    const LONG& ax = (&m_state_in.mouse.lX)[i];
+    DIDEVCAPS mouse_caps = {};
+    mouse_caps.dwSize = sizeof(mouse_caps);
+    m_mo_device->GetCapabilities(&mouse_caps);
+    // mouse buttons
+    // We don't use caps here due to reporting inconsistencies
+    for (u8 i = 0; i < std::size(m_state_in.mouse.rgbButtons); ++i)
+      AddInput(new Button(i, m_state_in.mouse.rgbButtons[i]));
+    // mouse axes
+    for (unsigned int i = 0; i < mouse_caps.dwAxes; ++i)
+    {
+      const LONG& ax = (&m_state_in.mouse.lX)[i];
 
-    // each axis gets a negative and a positive input instance associated with it
-    AddInput(new Axis(i, ax, (2 == i) ? -1 : -MOUSE_AXIS_SENSITIVITY));
-    AddInput(new Axis(i, ax, -(2 == i) ? 1 : MOUSE_AXIS_SENSITIVITY));
+      // each axis gets a negative and a positive input instance associated with it
+      AddInput(new Axis(i, ax, (2 == i) ? -1 : -MOUSE_AXIS_SENSITIVITY));
+      AddInput(new Axis(i, ax, -(2 == i) ? 1 : MOUSE_AXIS_SENSITIVITY));
+    }
+
+    // cursor, with a hax for-loop
+    for (unsigned int i = 0; i < 4; ++i)
+      AddInput(new Cursor(!!(i & 2), (&m_state_in.cursor.x)[i / 2], !!(i & 1)));
+
+    // Raw relative mouse movement.
+    for (unsigned int i = 0; i != mouse_caps.dwAxes; ++i)
+    {
+      AddInput(new RelativeMouseAxis(i, false, &m_state_in.relative_mouse));
+      AddInput(new RelativeMouseAxis(i, true, &m_state_in.relative_mouse));
+    }
   }
+}
 
-  // cursor, with a hax for-loop
-  for (unsigned int i = 0; i < 4; ++i)
-    AddInput(new Cursor(!!(i & 2), (&m_state_in.cursor.x)[i / 2], !!(i & 1)));
+void KeyboardMouse::ChangeWindow(HWND hwnd)
+{
+  std::lock_guard lock(m_device_mutex);
 
-  // Raw relative mouse movement.
-  for (unsigned int i = 0; i != mouse_caps.dwAxes; ++i)
-  {
-    AddInput(new RelativeMouseAxis(i, false, &m_state_in.relative_mouse));
-    AddInput(new RelativeMouseAxis(i, true, &m_state_in.relative_mouse));
-  }
+  HWND root_window = GetAncestor(hwnd, GA_ROOT);
+  if (!root_window)
+    root_window = hwnd;
+  m_window = root_window;
+
+  auto rebind = [root_window](LPDIRECTINPUTDEVICE8 device, std::string_view name) {
+    device->Unacquire();
+    const HRESULT cooperative_result =
+        device->SetCooperativeLevel(root_window, DISCL_FOREGROUND | DISCL_NONEXCLUSIVE);
+    const HRESULT acquire_result = SUCCEEDED(cooperative_result) ? device->Acquire() : E_FAIL;
+    NOTICE_LOG_FMT(CONTROLLERINTERFACE,
+                   "KeyboardMouse rebound foreground {} to hwnd={} (cooperative={}, acquire={})",
+                   name, static_cast<void*>(root_window), Common::HRWrap(cooperative_result),
+                   Common::HRWrap(acquire_result));
+  };
+
+  if (m_keyboard_uses_foreground)
+    rebind(m_kb_device, "keyboard");
+  if (m_mo_device && m_mouse_uses_foreground)
+    rebind(m_mo_device, "mouse");
 }
 
 void KeyboardMouse::UpdateCursorInput()
@@ -218,52 +307,101 @@ void KeyboardMouse::UpdateCursorInput()
 
 Core::DeviceRemoval KeyboardMouse::UpdateInput()
 {
-  UpdateCursorInput();
+  std::lock_guard lock(m_device_mutex);
 
-  DIMOUSESTATE2 tmp_mouse;
-
-  // if mouse position hasn't been updated in a short while, skip a dev state
-  DWORD cur_time = GetTickCount();
-  if (cur_time - m_last_update > DROP_INPUT_TIME)
+  if (m_mo_device)
   {
-    // set axes to zero
-    m_state_in.mouse = {};
-    m_state_in.relative_mouse = {};
+    UpdateCursorInput();
 
-    // skip this input state
-    m_mo_device->GetDeviceState(sizeof(tmp_mouse), &tmp_mouse);
-  }
+    DIMOUSESTATE2 tmp_mouse;
 
-  m_last_update = cur_time;
+    // if input hasn't been received for a short while, skip a device state
+    const DWORD cur_time = GetTickCount();
+    if (cur_time - m_last_update > DROP_INPUT_TIME)
+    {
+      m_state_in.mouse = {};
+      m_state_in.relative_mouse = {};
+      m_mo_device->GetDeviceState(sizeof(tmp_mouse), &tmp_mouse);
+    }
 
-  HRESULT mo_hr = m_mo_device->GetDeviceState(sizeof(tmp_mouse), &tmp_mouse);
-  if (DIERR_INPUTLOST == mo_hr || DIERR_NOTACQUIRED == mo_hr)
-  {
-    INFO_LOG_FMT(CONTROLLERINTERFACE, "Mouse device failed to get state");
-    if (FAILED(m_mo_device->Acquire()))
-      INFO_LOG_FMT(CONTROLLERINTERFACE, "Mouse device failed to re-acquire, we'll retry later");
-  }
-  else if (SUCCEEDED(mo_hr))
-  {
-    m_state_in.relative_mouse.Move({tmp_mouse.lX, tmp_mouse.lY, tmp_mouse.lZ});
-    m_state_in.relative_mouse.Update();
+    m_last_update = cur_time;
 
-    // need to smooth out the axes, otherwise it doesn't work for shit
-    for (unsigned int i = 0; i < 3; ++i)
-      ((&m_state_in.mouse.lX)[i] += (&tmp_mouse.lX)[i]) /= 2;
+    const HRESULT mo_hr = m_mo_device->GetDeviceState(sizeof(tmp_mouse), &tmp_mouse);
+    if (DIERR_INPUTLOST == mo_hr || DIERR_NOTACQUIRED == mo_hr)
+    {
+      INFO_LOG_FMT(CONTROLLERINTERFACE, "Mouse device failed to get state");
+      if (FAILED(m_mo_device->Acquire()))
+        INFO_LOG_FMT(CONTROLLERINTERFACE, "Mouse device failed to re-acquire, we'll retry later");
+    }
+    else if (SUCCEEDED(mo_hr))
+    {
+      m_state_in.relative_mouse.Move({tmp_mouse.lX, tmp_mouse.lY, tmp_mouse.lZ});
+      m_state_in.relative_mouse.Update();
 
-    // copy over the buttons
-    std::copy_n(tmp_mouse.rgbButtons, std::size(tmp_mouse.rgbButtons), m_state_in.mouse.rgbButtons);
+      // need to smooth out the axes, otherwise it doesn't work for shit
+      for (unsigned int i = 0; i < 3; ++i)
+        ((&m_state_in.mouse.lX)[i] += (&tmp_mouse.lX)[i]) /= 2;
+
+      std::copy_n(tmp_mouse.rgbButtons, std::size(tmp_mouse.rgbButtons),
+                  m_state_in.mouse.rgbButtons);
+    }
   }
 
   HRESULT kb_hr = m_kb_device->GetDeviceState(sizeof(m_state_in.keyboard), &m_state_in.keyboard);
   if (kb_hr == DIERR_INPUTLOST || kb_hr == DIERR_NOTACQUIRED)
   {
-    INFO_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to get state");
     if (SUCCEEDED(m_kb_device->Acquire()))
-      m_kb_device->GetDeviceState(sizeof(m_state_in.keyboard), &m_state_in.keyboard);
-    else
-      INFO_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to re-acquire, we'll retry later");
+      kb_hr = m_kb_device->GetDeviceState(sizeof(m_state_in.keyboard), &m_state_in.keyboard);
+  }
+
+  if (kb_hr != m_last_keyboard_state_result)
+  {
+    NOTICE_LOG_FMT(CONTROLLERINTERFACE, "KeyboardMouse state changed: {}", Common::HRWrap(kb_hr));
+    m_last_keyboard_state_result = kb_hr;
+  }
+
+  if (SUCCEEDED(kb_hr))
+  {
+    // DirectInput background keyboard access is unavailable on some Windows installations. In
+    // that case we use foreground cooperative mode, but some drivers report successful all-zero
+    // states even while the render window owns focus. Read the same physical key states through
+    // Win32 for this compatibility path. Keeping it foreground-scoped preserves Dolphin's normal
+    // focused-input behavior and prevents keys intended for another application from leaking in.
+    if (m_keyboard_uses_foreground)
+    {
+      HWND foreground_window = GetForegroundWindow();
+      if (foreground_window && GetAncestor(foreground_window, GA_ROOT) == m_window)
+      {
+        for (const auto& key : named_keys)
+        {
+          UINT scan_code = key.code;
+          if ((scan_code & 0x80) != 0)
+            scan_code = 0xe000 | (scan_code & 0x7f);
+
+          const UINT virtual_key = MapVirtualKeyW(scan_code, MAPVK_VSC_TO_VK_EX);
+          if (virtual_key != 0 && (GetAsyncKeyState(static_cast<int>(virtual_key)) & 0x8000) != 0)
+            m_state_in.keyboard[key.code] = 0x80;
+        }
+      }
+    }
+
+    const u8 diagnostic_keys =
+        (m_state_in.keyboard[DIK_ESCAPE] ? 1 : 0) |
+        (m_state_in.keyboard[DIK_T] ? 2 : 0) |
+        (m_state_in.keyboard[DIK_RETURN] ? 4 : 0) |
+        ((m_state_in.keyboard[DIK_LMENU] || m_state_in.keyboard[DIK_RMENU]) ? 8 : 0) |
+        (m_state_in.keyboard[DIK_PRIOR] ? 16 : 0) |
+        (m_state_in.keyboard[DIK_NEXT] ? 32 : 0);
+    if (diagnostic_keys != m_last_diagnostic_keys)
+    {
+      NOTICE_LOG_FMT(CONTROLLERINTERFACE,
+                     "KeyboardMouse hotkey state: escape={} t={} return={} alt={} page_up={} "
+                     "page_down={}",
+                     (diagnostic_keys & 1) != 0, (diagnostic_keys & 2) != 0,
+                     (diagnostic_keys & 4) != 0, (diagnostic_keys & 8) != 0,
+                     (diagnostic_keys & 16) != 0, (diagnostic_keys & 32) != 0);
+      m_last_diagnostic_keys = diagnostic_keys;
+    }
   }
 
   return Core::DeviceRemoval::Keep;

@@ -15,6 +15,13 @@
 #include <mach/mach.h>
 #elif defined BSD4_4 || defined __FreeBSD__ || defined __OpenBSD__
 #include <pthread_np.h>
+#elif defined __linux__
+#include <fstream>
+#include <limits>
+#include <sched.h>
+#include <sstream>
+#include <string>
+#include <utility>
 #elif defined __NetBSD__
 #include <sched.h>
 #elif defined __HAIKU__
@@ -25,6 +32,9 @@
 #include <ittnotify.h>
 #pragma comment(lib, "libittnotify.lib")
 #endif
+
+#include <algorithm>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #ifdef _WIN32
@@ -117,6 +127,85 @@ void SetCurrentThreadName(const char* name)
   SetCurrentThreadNameViaApi(name);
 }
 
+void PreferPerformanceCoresForCurrentThread()
+{
+  const HANDLE thread = GetCurrentThread();
+  SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+
+  THREAD_POWER_THROTTLING_STATE power_throttling{};
+  power_throttling.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+  power_throttling.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+  power_throttling.StateMask = 0;
+  SetThreadInformation(thread, ThreadPowerThrottling, &power_throttling, sizeof(power_throttling));
+
+  static auto pGetSystemCpuSetInformation =
+      reinterpret_cast<decltype(&GetSystemCpuSetInformation)>(
+          GetProcAddress(GetModuleHandleA("kernel32"), "GetSystemCpuSetInformation"));
+  static auto pSetThreadSelectedCpuSets =
+      reinterpret_cast<decltype(&SetThreadSelectedCpuSets)>(
+          GetProcAddress(GetModuleHandleA("kernel32"), "SetThreadSelectedCpuSets"));
+  if (!pGetSystemCpuSetInformation || !pSetThreadSelectedCpuSets)
+    return;
+
+  static const std::vector<ULONG> s_perf_cpu_set_ids = [] {
+    std::vector<ULONG> ids;
+    ULONG length = 0;
+    pGetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
+    if (length == 0)
+      return ids;
+
+    std::vector<u8> buffer(length);
+    if (!pGetSystemCpuSetInformation(
+            reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), length, &length,
+            GetCurrentProcess(), 0))
+    {
+      return ids;
+    }
+
+    BYTE min_eff = 255;
+    BYTE max_eff = 0;
+    for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;)
+    {
+      const auto* info =
+          reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+      if (info->Size == 0)
+        break;
+      if (info->Type == CpuSetInformation)
+      {
+        min_eff = std::min(min_eff, info->CpuSet.EfficiencyClass);
+        max_eff = std::max(max_eff, info->CpuSet.EfficiencyClass);
+      }
+      offset += info->Size;
+    }
+
+    if (max_eff <= min_eff)
+      return ids;
+
+    for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;)
+    {
+      const auto* info =
+          reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+      if (info->Size == 0)
+        break;
+      if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass == max_eff)
+        ids.push_back(info->CpuSet.Id);
+      offset += info->Size;
+    }
+    return ids;
+  }();
+
+  if (!s_perf_cpu_set_ids.empty())
+  {
+    pSetThreadSelectedCpuSets(thread, s_perf_cpu_set_ids.data(),
+                              static_cast<ULONG>(s_perf_cpu_set_ids.size()));
+  }
+}
+
+int GetCurrentProcessorIndex()
+{
+  return static_cast<int>(GetCurrentProcessorNumber());
+}
+
 #else  // !WIN32, so must be POSIX threads
 
 void SetThreadAffinity(std::thread::native_handle_type thread, u32 mask)
@@ -184,6 +273,98 @@ void SetCurrentThreadName(const char* name)
   // VTune uses OS thread names by default but probably supports longer names when set via its own
   // API.
   __itt_thread_set_name(name);
+#endif
+}
+
+void PreferPerformanceCoresForCurrentThread()
+{
+#ifdef __APPLE__
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__) && !defined(ANDROID)
+  static const std::vector<int> s_perf_cpus = [] {
+    std::vector<int> cpus;
+    auto parse_cpu_list = [&](const std::string& text) {
+      std::stringstream ss(text);
+      std::string token;
+      while (std::getline(ss, token, ','))
+      {
+        if (token.empty())
+          continue;
+        const auto dash = token.find('-');
+        if (dash == std::string::npos)
+        {
+          cpus.push_back(std::stoi(token));
+        }
+        else
+        {
+          const int start = std::stoi(token.substr(0, dash));
+          const int end = std::stoi(token.substr(dash + 1));
+          for (int cpu = start; cpu <= end; ++cpu)
+            cpus.push_back(cpu);
+        }
+      }
+    };
+
+    // Intel hybrid x86 kernels expose P-cores in /sys/devices/cpu_core/cpus (and E-cores in
+    // /sys/devices/cpu_atom/cpus). Only restrict affinity when both core classes exist.
+    {
+      std::ifstream core_file("/sys/devices/cpu_core/cpus");
+      std::ifstream atom_file("/sys/devices/cpu_atom/cpus");
+      std::string core_line, atom_line;
+      if (std::getline(core_file, core_line) && std::getline(atom_file, atom_line) &&
+          !core_line.empty() && !atom_line.empty())
+      {
+        parse_cpu_list(core_line);
+        if (!cpus.empty())
+          return cpus;
+      }
+    }
+
+    // Fallback for ARM big.LITTLE / heterogeneous CPUs exposing per-CPU capacity.
+    std::vector<std::pair<int, int>> capacities;
+    int min_cap = std::numeric_limits<int>::max();
+    int max_cap = std::numeric_limits<int>::min();
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+    {
+      std::ifstream cap_file("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity");
+      int cap = 0;
+      if (!(cap_file >> cap))
+        break;
+      capacities.emplace_back(cpu, cap);
+      min_cap = std::min(min_cap, cap);
+      max_cap = std::max(max_cap, cap);
+    }
+    if (max_cap > min_cap)
+    {
+      for (const auto& [cpu, cap] : capacities)
+      {
+        if (cap == max_cap)
+          cpus.push_back(cpu);
+      }
+    }
+    return cpus;
+  }();
+
+  if (!s_perf_cpus.empty())
+  {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int cpu : s_perf_cpus)
+    {
+      if (cpu >= 0 && cpu < CPU_SETSIZE)
+        CPU_SET(cpu, &set);
+    }
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  }
+#endif
+}
+
+int GetCurrentProcessorIndex()
+{
+#ifdef __linux__
+  return sched_getcpu();
+#else
+  return -1;
 #endif
 }
 

@@ -308,6 +308,156 @@ void PreprocessIndexedXF(CPArray array, u32 index, u16 address, u8 size)
   system.GetFifo().PushFifoAuxBuffer(new_data, buf_size);
 }
 
+static void XFRegWrittenSkipRender(Core::System& system, XFStateManager& xf_state_manager,
+                                   u32 address, u32 value)
+{
+  if (address < XFMEM_REGISTERS_START || address >= XFMEM_REGISTERS_END)
+    return;
+
+  switch (address)
+  {
+  case XFMEM_VTXSPECS:
+    VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+    break;
+  case XFMEM_SETNUMCHAN:
+    xf_state_manager.SetLightingConfigChanged();
+    break;
+  case XFMEM_SETCHAN0_AMBCOLOR:
+  case XFMEM_SETCHAN1_AMBCOLOR:
+  {
+    const u8 chan = static_cast<u8>(address - XFMEM_SETCHAN0_AMBCOLOR);
+    if (xfmem.ambColor[chan] != value)
+      xf_state_manager.SetMaterialColorChanged(chan);
+    break;
+  }
+  case XFMEM_SETCHAN0_MATCOLOR:
+  case XFMEM_SETCHAN1_MATCOLOR:
+  {
+    const u8 chan = static_cast<u8>(address - XFMEM_SETCHAN0_MATCOLOR);
+    if (xfmem.matColor[chan] != value)
+      xf_state_manager.SetMaterialColorChanged(chan + 2);
+    break;
+  }
+  case XFMEM_SETCHAN0_COLOR:
+  case XFMEM_SETCHAN1_COLOR:
+  case XFMEM_SETCHAN0_ALPHA:
+  case XFMEM_SETCHAN1_ALPHA:
+    xf_state_manager.SetLightingConfigChanged();
+    break;
+  case XFMEM_DUALTEX:
+    xf_state_manager.SetTexMatrixInfoChanged(-1);
+    break;
+  case XFMEM_SETMATRIXINDA:
+    xf_state_manager.SetTexMatrixChangedA(value);
+    VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+    break;
+  case XFMEM_SETMATRIXINDB:
+    xf_state_manager.SetTexMatrixChangedB(value);
+    VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+    break;
+  case XFMEM_SETVIEWPORT:
+  case XFMEM_SETVIEWPORT + 1:
+  case XFMEM_SETVIEWPORT + 2:
+  case XFMEM_SETVIEWPORT + 3:
+  case XFMEM_SETVIEWPORT + 4:
+  case XFMEM_SETVIEWPORT + 5:
+    xf_state_manager.SetViewportChanged();
+    system.GetPixelShaderManager().SetViewportChanged();
+    system.GetGeometryShaderManager().SetViewportChanged();
+    break;
+  case XFMEM_SETPROJECTION:
+  case XFMEM_SETPROJECTION + 1:
+  case XFMEM_SETPROJECTION + 2:
+  case XFMEM_SETPROJECTION + 3:
+  case XFMEM_SETPROJECTION + 4:
+  case XFMEM_SETPROJECTION + 5:
+  case XFMEM_SETPROJECTION + 6:
+    xf_state_manager.SetProjectionChanged();
+    system.GetGeometryShaderManager().SetProjectionChanged();
+    break;
+  case XFMEM_SETTEXMTXINFO:
+  case XFMEM_SETTEXMTXINFO + 1:
+  case XFMEM_SETTEXMTXINFO + 2:
+  case XFMEM_SETTEXMTXINFO + 3:
+  case XFMEM_SETTEXMTXINFO + 4:
+  case XFMEM_SETTEXMTXINFO + 5:
+  case XFMEM_SETTEXMTXINFO + 6:
+  case XFMEM_SETTEXMTXINFO + 7:
+    xf_state_manager.SetTexMatrixInfoChanged(address - XFMEM_SETTEXMTXINFO);
+    break;
+  case XFMEM_SETPOSTMTXINFO:
+  case XFMEM_SETPOSTMTXINFO + 1:
+  case XFMEM_SETPOSTMTXINFO + 2:
+  case XFMEM_SETPOSTMTXINFO + 3:
+  case XFMEM_SETPOSTMTXINFO + 4:
+  case XFMEM_SETPOSTMTXINFO + 5:
+  case XFMEM_SETPOSTMTXINFO + 6:
+  case XFMEM_SETPOSTMTXINFO + 7:
+    xf_state_manager.SetTexMatrixInfoChanged(address - XFMEM_SETPOSTMTXINFO);
+    break;
+  default:
+    break;
+  }
+}
+
+void LoadXFRegSkipRender(u16 base_address, u8 transfer_size, const u8* data)
+{
+  if (base_address > XFMEM_REGISTERS_END)
+    return;
+
+  u32 end_address = base_address + transfer_size;
+  if (end_address > XFMEM_REGISTERS_END)
+    end_address = XFMEM_REGISTERS_END;
+
+  auto& system = Core::System::GetInstance();
+  auto& xf_state_manager = system.GetXFStateManager();
+  auto* const xf_words = reinterpret_cast<u32*>(&xfmem);
+
+  if (base_address < XFMEM_REGISTERS_START)
+  {
+    const u32 xf_mem_base = base_address;
+    u32 xf_mem_transfer_size = transfer_size;
+    if (end_address > XFMEM_REGISTERS_START)
+    {
+      xf_mem_transfer_size = XFMEM_REGISTERS_START - base_address;
+      base_address = XFMEM_REGISTERS_START;
+    }
+
+    xf_state_manager.InvalidateXFRange(xf_mem_base, xf_mem_base + xf_mem_transfer_size);
+    for (u32 i = 0; i < xf_mem_transfer_size; ++i)
+    {
+      xf_words[xf_mem_base + i] = Common::swap32(data);
+      data += 4;
+    }
+  }
+
+  if (base_address >= XFMEM_REGISTERS_START)
+  {
+    for (u32 address = base_address; address < end_address; ++address)
+    {
+      const u32 value = Common::swap32(data);
+      XFRegWrittenSkipRender(system, xf_state_manager, address, value);
+      xf_words[address] = value;
+      data += 4;
+    }
+  }
+}
+
+void LoadIndexedXFSkipRender(CPArray array, u32 index, u16 address, u8 size)
+{
+  const u32 buf_size = size * sizeof(u32);
+  auto& system = Core::System::GetInstance();
+  const u8* const new_data = system.GetMemory().GetPointerForRangeReadOnly(
+      g_main_cp_state.array_bases[array] + g_main_cp_state.array_strides[array] * index, buf_size);
+  if (!new_data)
+    return;
+
+  u32* const curr_data = reinterpret_cast<u32*>(&xfmem) + address;
+  for (u32 i = 0; i < size; ++i)
+    curr_data[i] = Common::swap32(new_data + i * 4);
+  system.GetXFStateManager().InvalidateXFRange(address, address + size);
+}
+
 std::pair<std::string, std::string> GetXFRegInfo(u32 address, u32 value)
 {
 // Macro to set the register name and make sure it was written correctly via compile time assertion

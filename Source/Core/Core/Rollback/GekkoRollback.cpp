@@ -44,9 +44,11 @@
 #include "Common/FileUtil.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
+#include "Common/Thread.h"
 #include "Common/Timer.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/NetplaySettings.h"
+#include "Core/Config/GraphicsSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -74,6 +76,7 @@
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/GCAdapter.h"
 #include "VideoCommon/OnScreenDisplay.h"
+#include "VideoCommon/Fifo.h"
 #include "VideoCommon/VideoState.h"
 
 namespace Rollback
@@ -575,12 +578,15 @@ struct GekkoManager
   bool enable_random_inputs = false;
   bool disable_project_plus_music = false;
   bool native_stress = false;
+  std::optional<float> unthrottled_previous_speed;
+  std::optional<bool> unthrottled_previous_vsync;
   u32 stress_interval = 1;
   u32 stress_rollback_frames = 0;
   bool tracked_bitmap_clear = false;
   bool full_scan_benchmark = false;
   bool full_scan_keep_tracking = false;
   bool compare_confirmed_ram = false;
+  bool realtime_desync_check = false;
   // Lets host-I/O integrations avoid taking the manager mutex in ordinary sessions.
   std::atomic<bool> track_host_memory_writes{false};
   bool remote_ram_match = false;
@@ -784,7 +790,7 @@ GekkoManager g_manager;
 
 void LogStartFrameStateDigest(Core::System& system, int frame)
 {
-  if (!g_manager.compare_confirmed_ram || !g_manager.ring)
+  if (!g_manager.compare_confirmed_ram || g_manager.realtime_desync_check || !g_manager.ring)
     return;
 
   const std::span<const u8> state = g_manager.ring->LastState();
@@ -887,7 +893,7 @@ std::string_view DiagnosticEventName(GekkoGameEventType type)
 
 void RecordDiagnosticEvent(Core::System& system, const QueuedEvent& event)
 {
-  if (!g_manager.compare_confirmed_ram)
+  if (!g_manager.compare_confirmed_ram || g_manager.realtime_desync_check)
     return;
 
   DiagnosticEvent diagnostic;
@@ -1050,6 +1056,23 @@ void CompareRamDigest(int remote_player, const ENetAddress* sender, const RamDig
       local.core_timing_sections, remote.core_timing_sections, ROLLBACK_CORE_TIMING_SECTION_NAMES);
   const std::string hw_differences =
       describe_hash_differences(local.hw_sections, remote.hw_sections, ROLLBACK_HW_SECTION_NAMES);
+  bool deterministic_state_matches =
+      local.inputs == remote.inputs && local.core_ticks == remote.core_ticks &&
+      local.timebase == remote.timebase &&
+      local.fake_tb_start_value == remote.fake_tb_start_value &&
+      local.fake_tb_start_ticks == remote.fake_tb_start_ticks &&
+      local.decrementer == remote.decrementer && local.pc == remote.pc && local.npc == remote.npc &&
+      local.exceptions == remote.exceptions && local.downcount == remote.downcount &&
+      local.ppc_sections == remote.ppc_sections &&
+      local.core_timing_sections == remote.core_timing_sections;
+  // Hardware contains deliberately peer-local or asynchronously serviced state. SI reflects each
+  // peer's configured local controller and DVD can be at a different host prefetch position while
+  // the guest-visible CPU/RAM state is identical. Preserve the subsection hashes in the report,
+  // but do not turn those host-side timing differences into a live desync false positive. Any
+  // guest-visible divergence they cause is caught by RAM, CPU/CoreTiming, or video checkpoints.
+  const bool split_video_matches =
+      local.video_valid == remote.video_valid &&
+      (!local.video_valid || local.video_sections[0] == remote.video_sections[0]);
   constexpr std::size_t POWERPC_SECTION = 4;
   if (local.state_sections[POWERPC_SECTION] != remote.state_sections[POWERPC_SECTION] &&
       local.inputs == remote.inputs && local.core_ticks == remote.core_ticks &&
@@ -1075,7 +1098,9 @@ void CompareRamDigest(int remote_player, const ENetAddress* sender, const RamDig
   // example, IOS FSCore::Handle has two padding bytes between gid and uid whose values can differ
   // even though every meaningful field matches. Keep all state, timing, and section hashes in the
   // report, but only a confirmed RAM/L1 digest difference stops the full-replay verification.
-  if (ram_matches)
+  if (g_manager.realtime_desync_check ?
+          (ram_matches && deterministic_state_matches && split_video_matches) :
+          ram_matches)
     return;
 
   std::string differing_sections;
@@ -1091,8 +1116,16 @@ void CompareRamDigest(int remote_player, const ENetAddress* sender, const RamDig
   if (differing_sections.empty())
     differing_sections = "none";
 
+  const bool first_mismatch = !g_manager.first_ram_mismatch_frame;
   if (!g_manager.first_ram_mismatch_frame || remote.frame < *g_manager.first_ram_mismatch_frame)
     g_manager.first_ram_mismatch_frame = remote.frame;
+
+  if (first_mismatch && g_manager.realtime_desync_check)
+  {
+    OSD::AddTypedMessage(OSD::MessageType::RollbackVerification,
+                         fmt::format("Live desync detected at frame {}", remote.frame),
+                         std::numeric_limits<u32>::max(), OSD::Color::RED);
+  }
 
   if (!g_manager.ram_mismatch_details_frame || remote.frame < *g_manager.ram_mismatch_details_frame)
   {
@@ -1104,15 +1137,16 @@ void CompareRamDigest(int remote_player, const ENetAddress* sender, const RamDig
         "ARAM {:016x}/{:016x}; FakeVMEM {:016x}/{:016x}; L1 {:016x}/{:016x}; "
         "state {:016x}/{:016x}; inputs {} ({:016x}/{:016x}); "
         "timing ticks {}/{} TB {:#x}/{:#x} fake-TB-value {:#x}/{:#x} fake-TB-ticks {}/{} "
-        "DEC {:#x}/{:#x}; differing state sections [{}]; PPC [{}]; CoreTiming [{}]; HW [{}]",
+        "DEC {:#x}/{:#x}; split-video {:016x}/{:016x}; differing state sections [{}]; "
+        "PPC [{}]; CoreTiming [{}]; HW [{}]",
         remote.frame, remote_player, local.root, remote.root, local.mem1, remote.mem1, local.mem2,
         remote.mem2, local.aram, remote.aram, local.fake_vmem, remote.fake_vmem, local.l1,
         remote.l1, local.state, remote.state, local.inputs == remote.inputs ? "match" : "DIFFER",
         local.inputs, remote.inputs, local.core_ticks, remote.core_ticks, local.timebase,
         remote.timebase, local.fake_tb_start_value, remote.fake_tb_start_value,
         local.fake_tb_start_ticks, remote.fake_tb_start_ticks, local.decrementer,
-        remote.decrementer, differing_sections, ppc_differences, core_timing_differences,
-        hw_differences);
+        remote.decrementer, local.video_sections[0], remote.video_sections[0], differing_sections,
+        ppc_differences, core_timing_differences, hw_differences);
     LogDiagnosticEventHistory();
   }
 
@@ -1301,8 +1335,15 @@ bool HandleRamDiagnosticDatagram(const Common::ENet::RollbackDatagram& datagram)
   remote.efb_valid = (modes & DIAGNOSTIC_HAS_EFB) != 0;
   if (type == RAM_DIAGNOSTIC_MISMATCH)
   {
+    const bool first_mismatch = !g_manager.first_ram_mismatch_frame;
     if (!g_manager.first_ram_mismatch_frame || remote.frame < *g_manager.first_ram_mismatch_frame)
       g_manager.first_ram_mismatch_frame = remote.frame;
+    if (first_mismatch && g_manager.realtime_desync_check)
+    {
+      OSD::AddTypedMessage(OSD::MessageType::RollbackVerification,
+                           fmt::format("Live desync detected at frame {}", remote.frame),
+                           std::numeric_limits<u32>::max(), OSD::Color::RED);
+    }
     if (g_manager.stop_ram_compare_on_mismatch)
     {
       g_manager.compare_confirmed_ram = false;
@@ -1316,12 +1357,12 @@ bool HandleRamDiagnosticDatagram(const Common::ENet::RollbackDatagram& datagram)
                      "verification disabled and live emulation will continue",
                      remote_player, remote.frame);
     }
-    else
+    else if (first_mismatch)
     {
-      NOTICE_LOG_FMT(CORE,
-                     "Rollback RAM diagnostic: player {} reported mismatch frame {}; "
-                     "pausing to restore and dump it",
-                     remote_player, remote.frame);
+      NOTICE_LOG_FMT(CORE, "Rollback RAM diagnostic: player {} reported mismatch frame {}; {}",
+                     remote_player, remote.frame,
+                     g_manager.realtime_desync_check ? "live session continues" :
+                                                       "pausing to restore and dump it");
     }
     return true;
   }
@@ -1505,7 +1546,7 @@ void LogNetplayReplayMem1PageDifferences(Core::System& system,
 
 void VerifyRestoredRam(Core::System& system, int frame)
 {
-  if (!g_manager.compare_confirmed_ram)
+  if (!g_manager.compare_confirmed_ram || g_manager.realtime_desync_check)
     return;
 
   const auto expected_it = g_manager.ram_digests.find(frame);
@@ -1547,12 +1588,26 @@ void RecordRamDigest(Core::System& system, int frame)
   if (!g_manager.compare_confirmed_ram && !g_manager.compare_confirmed_video)
     return;
 
+  // Full verification hashes every saved frame and verifies every restore. That intentionally
+  // changes scheduling enough to hide some dual-core races. Live checking samples one immutable
+  // snapshot per second instead: divergence persists into the checkpoint, while ordinary frame
+  // timing remains representative of production gameplay.
+  if (g_manager.realtime_desync_check && frame >= 0 && frame % 60 != 0)
+    return;
+
   RamDigest digest{};
   digest.frame = frame;
   if (g_manager.compare_confirmed_ram)
   {
     digest.ram_valid = true;
     FillRamRegionHashes(system, &digest);
+  }
+  if (g_manager.realtime_desync_check)
+  {
+    const std::span<const u8> video = g_manager.ring->LastVideoState();
+    digest.video_valid = !video.empty();
+    if (digest.video_valid)
+      digest.video_sections[0] = XXH3_64bits(video.data(), video.size());
   }
   digest.inputs = g_manager.last_advance_input_hash;
   const std::span<const u8> state = g_manager.ring->LastState();
@@ -1736,7 +1791,7 @@ bool WriteRamRegion(const std::string& path, const u8* data, std::size_t size)
 bool DumpFirstRamMismatch(Core::System& system)
 {
   if (!g_manager.compare_confirmed_ram || g_manager.ram_diagnostic_dumped ||
-      !g_manager.first_ram_mismatch_frame || !g_manager.ring)
+      !g_manager.first_ram_mismatch_frame || !g_manager.ring || g_manager.realtime_desync_check)
   {
     return false;
   }
@@ -2004,9 +2059,8 @@ bool BeginNetplayReplayRecording(const std::string& game_key)
   g_manager.netplay_replay_initial_mem1_page_hashes.clear();
   g_manager.netplay_replay_sysconf.clear();
   g_manager.netplay_replay_brawl_controller_profiles = g_manager.brawl_controller_profiles;
-  g_manager.netplay_replay_controller_types.assign(g_manager.controller_types.begin(),
-                                                    g_manager.controller_types.begin() +
-                                                        g_manager.players);
+  g_manager.netplay_replay_controller_types.assign(
+      g_manager.controller_types.begin(), g_manager.controller_types.begin() + g_manager.players);
   g_manager.netplay_replay_recording = true;
   return true;
 }
@@ -2189,7 +2243,8 @@ bool ReadNetplayReplay(const std::string& path, ParsedNetplayReplay* replay)
       WireInput wire{};
       if (header.version >= 4)
       {
-        std::memcpy(&wire, stored_inputs.data() + static_cast<std::size_t>(port) * sizeof(WireInput),
+        std::memcpy(&wire,
+                    stored_inputs.data() + static_cast<std::size_t>(port) * sizeof(WireInput),
                     sizeof(wire));
         if (wire.controller_type > static_cast<u8>(ControllerType::Wiimote) ||
             wire.wiimote_length > wire.wiimote_data.size())
@@ -2587,12 +2642,16 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
   g_manager.stress_interval = std::max(1u, options.stress_interval);
   g_manager.stress_rollback_frames =
       options.stress_test ? static_cast<u32>(clamped_rollback_window) : 0;
+  g_manager.realtime_desync_check =
+      options.realtime_desync_check && !options.simulate_remote_p2 && players > 1;
   g_manager.remote_ram_match =
       options.remote_ram_match && !options.simulate_remote_p2 && players > 1;
   g_manager.remote_ram_match_activation_acked_players = 0;
-  g_manager.compare_confirmed_ram = (options.compare_confirmed_ram || g_manager.remote_ram_match) &&
+  g_manager.compare_confirmed_ram = (options.compare_confirmed_ram || g_manager.remote_ram_match ||
+                                     g_manager.realtime_desync_check) &&
                                     !options.simulate_remote_p2 && players > 1;
-  g_manager.track_host_memory_writes.store(g_manager.compare_confirmed_ram,
+  g_manager.track_host_memory_writes.store(g_manager.compare_confirmed_ram &&
+                                               !g_manager.realtime_desync_check,
                                            std::memory_order_release);
   g_manager.compare_confirmed_video =
       options.compare_confirmed_video && !options.simulate_remote_p2 && players > 1;
@@ -2602,6 +2661,14 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
   DirtyPages::SetCommitProfilingEnabled(options.deep_logging);
   DirtyPages::SetParallelCompareEnabled(options.parallel_dirty_compare);
   SetCoarseFifoTiming(options.coarse_fifo_timing);
+  if (options.unthrottled_test)
+  {
+    g_manager.unthrottled_previous_speed = Config::Get(Config::MAIN_EMULATION_SPEED);
+    g_manager.unthrottled_previous_vsync = Config::Get(Config::GFX_VSYNC);
+    Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 0.0f);
+    Config::SetCurrent(Config::GFX_VSYNC, false);
+    Core::SetIsThrottlerTempDisabled(true);
+  }
   g_manager.late_vi_guard = options.late_vi_guard;
   g_manager.ram_diagnostic_dumped = false;
   g_manager.video_diagnostic_dumped = false;
@@ -2850,11 +2917,12 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
   g_manager.full_scan_keep_tracking = options.full_scan_keep_tracking;
   const int snapshot_slots =
       g_manager.remote_ram_match ? REMOTE_RAM_MATCH_SNAPSHOT_SLOTS : RING_SNAPSHOT_SLOTS;
+  const bool full_ram_diagnostics =
+      options.compare_confirmed_ram && !g_manager.realtime_desync_check;
   g_manager.ring = std::make_unique<SnapshotRing>(
       snapshot_slots, g_manager.tracked_bitmap_clear, g_manager.full_scan_benchmark,
-      g_manager.full_scan_keep_tracking, options.compare_confirmed_ram,
-      options.compare_confirmed_video,
-      options.deep_logging || g_manager.compare_confirmed_ram || g_manager.compare_confirmed_video);
+      g_manager.full_scan_keep_tracking, full_ram_diagnostics, options.compare_confirmed_video,
+      options.deep_logging || full_ram_diagnostics || g_manager.compare_confirmed_video);
   g_manager.stop_requested.store(false, std::memory_order_relaxed);
   g_manager.vi_boundary_pending.store(false, std::memory_order_relaxed);
   g_manager.precise_vi_tail.store(false, std::memory_order_relaxed);
@@ -2872,7 +2940,8 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
       "stress_rollback_frames={}, "
       "tracked_bitmap_clear={}, "
       "full_scan_benchmark={}, full_scan_keep_tracking={}, parallel_dirty_compare={}, "
-      "compare_confirmed_ram={}, remote_ram_match={}, compare_confirmed_video={}, "
+      "compare_confirmed_ram={}, realtime_desync_check={}, remote_ram_match={}, "
+      "compare_confirmed_video={}, "
       "frame_boundary={})",
       game_name, players, local_player, session_id, clamped_delay, clamped_rollback_window,
       clamped_prediction,
@@ -2886,10 +2955,19 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
       options.native_stress ? std::max(1u, options.stress_interval) : STRESS_INPUT_PERIOD_FRAMES,
       clamped_rollback_window, g_manager.tracked_bitmap_clear, g_manager.full_scan_benchmark,
       g_manager.full_scan_keep_tracking, options.parallel_dirty_compare,
-      g_manager.compare_confirmed_ram, g_manager.remote_ram_match,
+      g_manager.compare_confirmed_ram, g_manager.realtime_desync_check, g_manager.remote_ram_match,
       g_manager.compare_confirmed_video, FrameBoundaryName(g_manager.frame_boundary));
-  NOTICE_LOG_FMT(CORE, "GekkoNet optimization settings: coarse_fifo_timing={}, late_vi_guard={}",
-                 UseCoarseFifoTiming(), g_manager.late_vi_guard);
+  NOTICE_LOG_FMT(CORE,
+                 "GekkoNet optimization settings: coarse_fifo_timing={}, unthrottled_test={}, "
+                 "late_vi_guard={}",
+                 UseCoarseFifoTiming(), options.unthrottled_test, g_manager.late_vi_guard);
+  if (options.unthrottled_test)
+  {
+    NOTICE_LOG_FMT(CORE, "GekkoNet uncapped test effective settings: speed={}, vsync={}, "
+                         "temporary_throttle_disabled={}",
+                   Config::Get(Config::MAIN_EMULATION_SPEED), Config::Get(Config::GFX_VSYNC),
+                   Core::GetIsThrottlerTempDisabled());
+  }
   return true;
 }
 
@@ -3007,6 +3085,17 @@ void StopGekkoSession()
   DirtyPages::SetCommitProfilingEnabled(false);
   DirtyPages::SetParallelCompareEnabled(false);
   Rollback::SetCoarseFifoTiming(false);
+  Core::SetIsThrottlerTempDisabled(false);
+  if (g_manager.unthrottled_previous_speed)
+  {
+    Config::SetCurrent(Config::MAIN_EMULATION_SPEED, *g_manager.unthrottled_previous_speed);
+    g_manager.unthrottled_previous_speed.reset();
+  }
+  if (g_manager.unthrottled_previous_vsync)
+  {
+    Config::SetCurrent(Config::GFX_VSYNC, *g_manager.unthrottled_previous_vsync);
+    g_manager.unthrottled_previous_vsync.reset();
+  }
   if (had_session)
     NOTICE_LOG_FMT(CORE, "GekkoNet: Session stopped ({:.3f} ms shutdown)", elapsed_ms());
   NOTICE_LOG_FMT(CORE, "Shutdown lifecycle: StopGekkoSession completed ({:.3f} ms)", elapsed_ms());
@@ -3716,8 +3805,8 @@ static void MaybeLogPerformance(Core::System& system)
       g_manager.native_stress ? g_manager.stress_interval : STRESS_INPUT_PERIOD_FRAMES,
       g_manager.native_stress ? g_manager.stress_rollback_frames :
       g_manager.stress_test   ? s_stress_packet_delay_frames -
-                                    static_cast<u64>(g_manager.configured_local_delay) - 1 :
-                                0,
+                                  static_cast<u64>(g_manager.configured_local_delay) - 1 :
+                              0,
       g_manager.tracked_bitmap_clear, g_manager.full_scan_benchmark);
 
   NOTICE_LOG_FMT(
@@ -3751,11 +3840,12 @@ static void MaybeLogPerformance(Core::System& system)
     NOTICE_LOG_FMT(
         CORE,
         "GekkoNet replay scheduling: thread CPU {:.3f}/{:.3f} ms avg/max; off-CPU "
-        "{:.3f}/{:.3f} ms avg/max ({} replay frames)",
+        "{:.3f}/{:.3f} ms avg/max ({} replay frames, cpu {})",
         average(g_manager.perf_replay_thread_cpu_ms, g_manager.perf_replay_thread_cpu_count),
         g_manager.perf_replay_thread_cpu_max_ms,
         average(g_manager.perf_replay_descheduled_ms, g_manager.perf_replay_thread_cpu_count),
-        g_manager.perf_replay_descheduled_max_ms, g_manager.perf_replay_thread_cpu_count);
+        g_manager.perf_replay_descheduled_max_ms, g_manager.perf_replay_thread_cpu_count,
+        Common::GetCurrentProcessorIndex());
   }
 
   NOTICE_LOG_FMT(CORE,
@@ -4221,6 +4311,9 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
       if (g_manager.compare_confirmed_ram)
       {
         g_manager.last_advance_input_hash = XXH3_64bits(event.inputs.data(), event.inputs.size());
+      }
+      if (g_manager.compare_confirmed_ram && !g_manager.realtime_desync_check)
+      {
         for (int p = 0; p < g_manager.players; ++p)
         {
           const int handle = g_manager.player_handles[p];
@@ -4314,7 +4407,7 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
         g_manager.pending_input_latency_frames.push_back(
             {event.frame, *applied_sample_time_ns, selected_time_ns, SteadyNowNs(), 0});
       }
-      if (g_manager.compare_confirmed_ram)
+      if (g_manager.compare_confirmed_ram && !g_manager.realtime_desync_check)
       {
         NOTICE_LOG_FMT(CORE,
                        "Rollback input diagnostic: advance frame {} input={:016x} rollback={} "
@@ -4322,7 +4415,8 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
                        event.frame, g_manager.last_advance_input_hash, event.rolling_back,
                        event.running_ahead);
       }
-      if (g_manager.compare_confirmed_ram && !start_players.empty())
+      if (g_manager.compare_confirmed_ram && !g_manager.realtime_desync_check &&
+          !start_players.empty())
       {
         const auto si0_after = system.GetSerialInterface().GetInputRegisters(0);
         const auto si1_after = system.GetSerialInterface().GetInputRegisters(1);
@@ -4441,10 +4535,10 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
       if (thread_cpu_end_ns && g_manager.frame_execution_thread_cpu_start_ns &&
           *thread_cpu_end_ns >= *g_manager.frame_execution_thread_cpu_start_ns)
       {
-        const double thread_cpu_ms = static_cast<double>(
-                                         *thread_cpu_end_ns -
-                                         *g_manager.frame_execution_thread_cpu_start_ns) /
-                                     1'000'000.0;
+        const double thread_cpu_ms =
+            static_cast<double>(*thread_cpu_end_ns -
+                                *g_manager.frame_execution_thread_cpu_start_ns) /
+            1'000'000.0;
         const double descheduled_ms = std::max(0.0, elapsed - thread_cpu_ms);
         ++g_manager.perf_replay_thread_cpu_count;
         g_manager.perf_replay_thread_cpu_ms += thread_cpu_ms;

@@ -13,8 +13,8 @@
 
 #include <xxh3.h>
 
-#include "Common/FPURoundMode.h"
 #include "Common/ChunkFile.h"
+#include "Common/FPURoundMode.h"
 #include "Common/Logging/Log.h"
 #include "Core/Core.h"
 #include "Core/DSPEmulator.h"
@@ -29,8 +29,9 @@
 #include "Core/Rollback/DirtyPages.h"
 #include "Core/State.h"
 #include "Core/System.h"
-#include "VideoCommon/Fifo.h"
 #include "VideoCommon/AsyncRequests.h"
+#include "VideoCommon/BPStructs.h"
+#include "VideoCommon/Fifo.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/VideoState.h"
 
@@ -80,27 +81,23 @@ double MillisecondsSince(std::chrono::steady_clock::time_point start)
       .count();
 }
 
-// A rollback snapshot represents one emulated instant. Drain deterministic FIFO work and hold the
-// DSP lock across the complete Orca save or restore so the GPU and DSP cannot advance between the
-// serialized device state and RAM commit. The GPU loop stays alive to service blocking video-state
-// requests, but restored FIFO commands remain suspended until the whole snapshot operation ends.
+// A rollback snapshot represents one emulated instant. Hold the DSP lock (no-op for DSP HLE,
+// required for threaded DSP LLE) and, when synchronizing the GPU (loads outside an active replay
+// batch and non-split saves), drain deterministic FIFO work before touching guest RAM or device
+// state.
 class SnapshotExecutionBarrier
 {
 public:
-  explicit SnapshotExecutionBarrier(Core::System& system) : m_system(system)
+  explicit SnapshotExecutionBarrier(Core::System& system, bool synchronize_gpu = true)
+      : m_system(system)
   {
     if (!system.IsDualCoreMode() || !Core::IsRunning(system))
       return;
 
     const auto start = std::chrono::steady_clock::now();
     system.GetDSP().GetDSPEmulator()->PauseAndLock();
-    auto& fifo = system.GetFifo();
-    if (!fifo.IsRollbackBatchExecutionActive())
-    {
-      fifo.SyncGPU(Fifo::SyncGPUReason::Other);
-      fifo.SetRollbackSnapshotExecutionSuspended(true);
-      m_owns_fifo_suspension = true;
-    }
+    if (synchronize_gpu)
+      m_system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other, true);
     m_wait_ms = MillisecondsSince(start);
     m_active = true;
   }
@@ -110,8 +107,6 @@ public:
     if (!m_active)
       return;
 
-    if (m_owns_fifo_suspension)
-      m_system.GetFifo().SetRollbackSnapshotExecutionSuspended(false);
     m_system.GetDSP().GetDSPEmulator()->UnpauseAndUnlock();
   }
 
@@ -123,7 +118,6 @@ public:
 private:
   Core::System& m_system;
   bool m_active = false;
-  bool m_owns_fifo_suspension = false;
   double m_wait_ms = 0.0;
 };
 
@@ -139,10 +133,11 @@ void CaptureSplitVideoState(const std::shared_ptr<SnapshotRing::VideoSnapshot>& 
   {
     u8* pointer = snapshot->buffer.data();
     PointerWrap state(&pointer, snapshot->buffer.size(), PointerWrap::Mode::Write);
-    VideoCommon_DoStateRollbackGPU(state);
+    VideoCommon_DoStateRollbackGPU(state, /*external_tmem=*/true);
     const std::size_t size = state.GetOffsetFromPreviousPosition(snapshot->buffer.data());
     if (state.IsWriteMode())
     {
+      TexDecoder_SaveRollbackTmem(&snapshot->tmem);
       snapshot->size = size;
       snapshot->state.store(SnapshotRing::VideoCaptureState::Ready, std::memory_order_release);
       return;
@@ -153,21 +148,42 @@ void CaptureSplitVideoState(const std::shared_ptr<SnapshotRing::VideoSnapshot>& 
 }
 
 bool RestoreSplitVideoState(Core::System& system,
-                            const std::shared_ptr<SnapshotRing::VideoSnapshot>& snapshot)
+                            const std::shared_ptr<SnapshotRing::VideoSnapshot>& snapshot,
+                            bool direct_cpu)
 {
-  if (!snapshot ||
-      snapshot->state.load(std::memory_order_acquire) != SnapshotRing::VideoCaptureState::Ready)
+  const bool ready =
+      snapshot &&
+      snapshot->state.load(std::memory_order_acquire) == SnapshotRing::VideoCaptureState::Ready;
+  if (!ready)
   {
     ERROR_LOG_FMT(CORE, "Rollback: split video state was not ready at load");
     return false;
   }
 
-  bool restored = false;
-  AsyncRequests::GetInstance()->PushBlockingEvent([&] {
-    system.GetFifo().ApplyRollbackFifoState();
+  if (direct_cpu)
+  {
+    // GPU decoding is suspended in rollback batch mode and vertices were already flushed on entry;
+    // restore CPU-owned FIFO tail, GPU register structs, and page-versioned TMEM directly here
+    // without a second GPU-thread round-trip. EndRollbackBatchExecution() runs BPReload() on exit.
+    system.GetFifo().ApplyRollbackFifoState(/*on_gpu_thread=*/false);
     u8* pointer = snapshot->buffer.data();
     PointerWrap state(&pointer, snapshot->size, PointerWrap::Mode::Read);
-    VideoCommon_DoStateRollbackGPU(state);
+    VideoCommon_DoStateRollbackGPU(state, /*external_tmem=*/true, /*skip_backend_reload=*/true);
+    if (state.IsReadMode())
+      TexDecoder_LoadRollbackTmem(snapshot->tmem);
+    return state.IsReadMode();
+  }
+
+  bool restored = false;
+  AsyncRequests::GetInstance()->PushBlockingEvent([&] {
+    // On the video thread: first apply the CPU-restored FIFO tail and drop any stale captures,
+    // then restore GPU-owned registers, page-versioned TMEM, and re-seed preprocess CP state.
+    system.GetFifo().ApplyRollbackFifoState(/*on_gpu_thread=*/true);
+    u8* pointer = snapshot->buffer.data();
+    PointerWrap state(&pointer, snapshot->size, PointerWrap::Mode::Read);
+    VideoCommon_DoStateRollbackGPU(state, /*external_tmem=*/true, /*skip_backend_reload=*/false);
+    if (state.IsReadMode())
+      TexDecoder_LoadRollbackTmem(snapshot->tmem);
     restored = state.IsReadMode();
   });
   return restored;
@@ -505,31 +521,31 @@ bool IsResimulating()
 
 void BeginResimulationBatch(Core::System& system)
 {
-  system.GetFifo().BeginRollbackBatchExecution();
+  // LoadSlot() enters rollback batch execution directly so it knows whether the target slot's
+  // video snapshot is already Ready (allowing an immediate abort of discarded live GPU work).
+  (void)system;
 }
 
 void SetResimulating(bool resimulating)
 {
-  const bool changed = s_resimulating.load(std::memory_order_relaxed) != resimulating;
+  const bool was_resimulating =
+      s_resimulating.exchange(resimulating, std::memory_order_relaxed);
   auto& system = Core::System::GetInstance();
   auto& fifo = system.GetFifo();
-  if (changed && system.IsDualCoreMode() && Core::IsRunning(system))
+  if (resimulating)
   {
-    if (resimulating)
-    {
-      if (!fifo.IsRollbackBatchExecutionActive())
-        fifo.BeginRollbackBatchExecution();
-    }
-    else if (!fifo.IsRollbackBatchExecutionActive())
-    {
-      fifo.SyncGPU(Fifo::SyncGPUReason::Other);
-    }
+    if (system.IsDualCoreMode() && Core::IsRunning(system) && fifo.UseDeterministicGPUThread())
+      fifo.BeginRollbackBatchExecution();
+    VideoCommon_SetSkipRender(true);
   }
-
-  s_resimulating.store(resimulating, std::memory_order_relaxed);
-  VideoCommon_SetSkipRender(resimulating);
-  if (!resimulating)
-    fifo.EndRollbackBatchExecution();
+  else
+  {
+    VideoCommon_SetSkipRender(false);
+    if (fifo.IsRollbackBatchExecutionActive())
+      fifo.EndRollbackBatchExecution();
+    else if (was_resimulating && !system.IsDualCoreMode() && Core::IsRunning(system))
+      BPReload();
+  }
 }
 
 bool IsDetailedResimProfilingEnabled()
@@ -756,7 +772,13 @@ void SnapshotRing::Forget(Slot* slot)
     DirtyPages::Drop(slot->page_snapshot_id);
   slot->page_snapshot_id = 0;
   slot->split_video_state = false;
-  slot->video_snapshot.reset();
+  // Keep slot->video_snapshot allocated so its ~1.1 MB buffer is reused across frames instead of
+  // being freed and re-faulted on every Save().
+  if (slot->video_snapshot)
+  {
+    slot->video_snapshot->state.store(VideoCaptureState::None, std::memory_order_release);
+    slot->video_snapshot->size = 0;
+  }
   slot->frame = -1;
 }
 
@@ -824,6 +846,17 @@ std::span<const u8> SnapshotRing::LastState() const
   return {slot.state.data(), slot.state_size};
 }
 
+std::span<const u8> SnapshotRing::LastVideoState() const
+{
+  const Slot& slot = m_slots[m_last];
+  if (!slot.video_snapshot ||
+      slot.video_snapshot->state.load(std::memory_order_acquire) != VideoCaptureState::Ready)
+  {
+    return {};
+  }
+  return {slot.video_snapshot->buffer.data(), slot.video_snapshot->size};
+}
+
 const State::RollbackStateLayout& SnapshotRing::LastStateLayout() const
 {
   return m_slots[m_last].state_layout;
@@ -843,10 +876,18 @@ const EFBRollbackAuditCapture* SnapshotRing::EFBAuditForFrame(s64 frame) const
 
 void SnapshotRing::Reset(Core::System& system)
 {
+  system.GetFifo().EndRollbackBatchExecution();
+  system.GetFifo().CancelRollbackVideoCaptures();
   for (Slot& slot : m_slots)
   {
     slot.frame = -1;
     slot.page_snapshot_id = 0;
+    slot.split_video_state = false;
+    if (slot.video_snapshot)
+    {
+      slot.video_snapshot->state.store(VideoCaptureState::None, std::memory_order_release);
+      slot.video_snapshot->size = 0;
+    }
   }
   DirtyPages::Disarm(this);
   m_dirty_page_tracking.reset();
@@ -868,8 +909,10 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   m_last_save_timings = {};
   const bool split_video_state =
       system.IsDualCoreMode() && system.GetFifo().UseDeterministicGPUThread();
-  SnapshotExecutionBarrier execution_barrier(system);
-  m_last_save_timings.execution_barrier_ms = execution_barrier.WaitMilliseconds();
+  // Deterministic dual core records CPU-owned state at the preprocessing boundary and queues a
+  // GPU-owned capture at that same command position. The worker publishes the capture
+  // asynchronously; a load drains it before restoring the slot.
+  SnapshotExecutionBarrier execution_barrier(system, !split_video_state);
   // Re-saving a frame after a rewind reuses its slot; otherwise take the next one.
   Slot* slot = Find(frame);
   const bool compare_replayed_frame =
@@ -896,7 +939,27 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     m_next = (m_next + 1) % m_slots.size();
   }
   m_last = static_cast<std::size_t>(slot - m_slots.data());
+  double slot_reuse_wait_ms = 0.0;
+  if (split_video_state && slot->video_snapshot &&
+      slot->video_snapshot->state.load(std::memory_order_acquire) == VideoCaptureState::Pending)
+  {
+    // The video thread has not finished this slot's previous capture yet (a whole ring behind).
+    // Let it catch up before reusing the buffer.
+    const auto wait_start = std::chrono::steady_clock::now();
+    auto& fifo = system.GetFifo();
+    fifo.WaitForGpuThreadIdle();
+    if (slot->video_snapshot->state.load(std::memory_order_acquire) == VideoCaptureState::Pending)
+      fifo.CancelRollbackVideoCaptures();
+    slot_reuse_wait_ms = MillisecondsSince(wait_start);
+  }
   Forget(slot);
+  slot->split_video_state = split_video_state;
+  if (split_video_state)
+  {
+    if (!slot->video_snapshot)
+      slot->video_snapshot = std::make_shared<VideoSnapshot>();
+    slot->video_snapshot->state.store(VideoCaptureState::Pending, std::memory_order_release);
+  }
   bool armed_now;
   const bool dirty_page_tracking = UseDirtyPageTracking(system, &armed_now);
   if (trace)
@@ -921,24 +984,25 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     m_last_save_timings.state_bytes = slot->state_size;
   }
 
-  slot->split_video_state = split_video_state;
   if (split_video_state)
   {
-    slot->video_snapshot = std::make_shared<VideoSnapshot>();
-    slot->video_snapshot->state.store(VideoCaptureState::Pending, std::memory_order_release);
-    const std::shared_ptr<VideoSnapshot> video_snapshot = slot->video_snapshot;
-    // SyncGPU above establishes the exact FIFO boundary and the execution barrier keeps it
-    // stable. Serialize the GPU-owned half asynchronously while the CPU commits dirty RAM.
-    AsyncRequests::GetInstance()->PushEvent(
-        [video_snapshot] { CaptureSplitVideoState(video_snapshot, true); });
-    // PushEvent normally relies on future FIFO work to wake the deterministic GPU thread. The
-    // snapshot barrier deliberately prevents that work, so wake the worker explicitly.
-    system.GetFifo().WakeGpuForBlockingRequest();
+    auto& fifo = system.GetFifo();
+    if (fifo.IsRollbackBatchExecutionActive())
+    {
+      // GPU decoding is suspended during a rollback replay batch; capture directly on CPU thread
+      // without waking the GPU worker (no vertices are queued while skipping render).
+      CaptureSplitVideoState(slot->video_snapshot, true);
+    }
+    else
+    {
+      const std::shared_ptr<VideoSnapshot> video_snapshot = slot->video_snapshot;
+      fifo.QueueRollbackVideoCapture(
+          [video_snapshot](bool run) { CaptureSplitVideoState(video_snapshot, run); });
+    }
   }
-  else
-  {
-    slot->video_snapshot.reset();
-  }
+
+  m_last_save_timings.execution_barrier_ms =
+      execution_barrier.WaitMilliseconds() + slot_reuse_wait_ms;
 
   auto& memory = system.GetMemory();
   // Dirty-page tracking: commit the RAM written since the last snapshot and open this snapshot's
@@ -986,15 +1050,6 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
       !g_framebuffer_manager->CaptureEFBRollbackAudit(&slot->audit_efb))
   {
     ERROR_LOG_FMT(CORE, "Rollback EFB audit: frame {} save readback failed", frame);
-  }
-  if (split_video_state)
-  {
-    AsyncRequests::GetInstance()->WaitForEmptyQueue();
-    if (slot->video_snapshot->state.load(std::memory_order_acquire) != VideoCaptureState::Ready)
-    {
-      ERROR_LOG_FMT(CORE, "Rollback: split video capture failed for frame {}", frame);
-      return false;
-    }
   }
   slot->frame = frame;
 
@@ -1069,14 +1124,26 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   if (trace)
     NOTICE_LOG_FMT(CORE, "Rollback trace: load frame {} begin", frame);
   m_last_load_timings = {};
-  SnapshotExecutionBarrier execution_barrier(system);
-  m_last_load_timings.execution_barrier_ms = execution_barrier.WaitMilliseconds();
   Slot* slot = Find(frame);
   if (!slot || slot->state_size == 0)
   {
     ERROR_LOG_FMT(CORE, "Rollback: no snapshot for frame {}", frame);
     return false;
   }
+  auto& fifo = system.GetFifo();
+  const bool target_video_ready =
+      !m_audit_video && !redisplay && slot->split_video_state && slot->video_snapshot &&
+      slot->video_snapshot->state.load(std::memory_order_acquire) == VideoCaptureState::Ready;
+  if (slot->split_video_state && !redisplay)
+  {
+    // Fast rollback drain: when the target video snapshot is already Ready, skip drawing discarded
+    // live frames up to the final preprocessed XFB copy+clear (GXCopyDisp), then run that clear
+    // and render only the post-clear tail before BeginField (zero flashing, ~1 ms faster load).
+    fifo.BeginRollbackBatchExecution(/*allow_fast_drain=*/target_video_ready);
+  }
+  const bool batch_active = fifo.IsRollbackBatchExecutionActive();
+  SnapshotExecutionBarrier execution_barrier(system, /*synchronize_gpu=*/!batch_active);
+  m_last_load_timings.execution_barrier_ms = execution_barrier.WaitMilliseconds();
 
   // Restore RAM before device state: some devices (emulated Bluetooth) re-parse pending IOS
   // requests from RAM while loading, and live RAM may already hold a newer reply. The device-state
@@ -1126,8 +1193,7 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   m_last_load_timings.changed_cache_lines = 0;
   for (const ChangedMemoryRange& range : m_changed_ranges)
   {
-    m_last_load_timings.changed_cache_lines +=
-        (range.length + JIT_CACHE_LINE - 1) / JIT_CACHE_LINE;
+    m_last_load_timings.changed_cache_lines += (range.length + JIT_CACHE_LINE - 1) / JIT_CACHE_LINE;
   }
   // Standalone ARAM is not CPU executable memory. FakeVMEM's canonical bitmap range maps back to
   // its physical fastmem address for invalidation.
@@ -1166,7 +1232,8 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
                                           std::span<u8>(slot->state.data(), slot->state_size));
     VideoCommon_SetSplitRollbackVideoState(false);
     if (ok && slot->split_video_state)
-      ok = RestoreSplitVideoState(system, slot->video_snapshot);
+      ok = RestoreSplitVideoState(system, slot->video_snapshot,
+                                  /*direct_cpu=*/batch_active && !redisplay);
     if (trace)
       NOTICE_LOG_FMT(CORE, "Rollback trace: load frame {} state done (ok={})", frame, ok);
     VideoCommon_SetSnapshotRedisplays(false);

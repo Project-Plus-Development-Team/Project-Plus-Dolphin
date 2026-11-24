@@ -38,6 +38,7 @@ public:
   void Load(Config::Layer* layer) override
   {
     layer->Set(Config::MAIN_CPU_THREAD, m_settings.cpu_thread);
+    layer->Set(Config::MAIN_GPU_DETERMINISM_MODE, std::string("fake-completion"));
     layer->Set(Config::MAIN_CPU_CORE, m_settings.cpu_core);
     layer->Set(Config::MAIN_ENABLE_CHEATS, m_settings.enable_cheats);
 #ifdef USE_RETRO_ACHIEVEMENTS
@@ -78,7 +79,11 @@ public:
     layer->Set(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM, m_settings.xfb_to_texture_enable);
     layer->Set(Config::GFX_HACK_DISABLE_COPY_TO_VRAM, m_settings.disable_copy_to_vram);
     layer->Set(Config::GFX_HACK_IMMEDIATE_XFB, m_settings.immediate_xfb_enable);
+    layer->Set(Config::GFX_HACK_CAP_IMMEDIATE_XFB, false);
     layer->Set(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES, m_settings.efb_emulate_format_changes);
+    layer->Set(Config::GFX_HACK_VI_SKIP, false);
+    layer->Set(Config::GFX_MODS_ENABLE, false);
+    layer->Set(Config::GFX_VSYNC, false);
     layer->Set(Config::GFX_SAFE_TEXTURE_CACHE_COLOR_SAMPLES,
                m_settings.safe_texture_cache_color_samples);
     layer->Set(Config::GFX_PERF_QUERIES_ENABLE, m_settings.perf_queries_enable);

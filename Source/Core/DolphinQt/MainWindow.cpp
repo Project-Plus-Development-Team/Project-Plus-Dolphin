@@ -2215,10 +2215,9 @@ void MainWindow::StartManagedNetPlay()
   const bool start_fullscreen = start_fullscreen_it != ticket.end() &&
                                 start_fullscreen_it->second.is<bool>() &&
                                 start_fullscreen_it->second.get<bool>();
-  const bool disable_project_plus_music =
-      disable_project_plus_music_it != ticket.end() &&
-      disable_project_plus_music_it->second.is<bool>() &&
-      disable_project_plus_music_it->second.get<bool>();
+  const bool disable_project_plus_music = disable_project_plus_music_it != ticket.end() &&
+                                          disable_project_plus_music_it->second.is<bool>() &&
+                                          disable_project_plus_music_it->second.get<bool>();
   Config::SetCurrent(Config::MAIN_SAVE_NETPLAY_REPLAYS, save_replays);
   Config::SetCurrent(Config::MAIN_FULLSCREEN, start_fullscreen);
   // Networked/replay sessions must start from the same save and never write it back. Offline Play
@@ -2399,8 +2398,8 @@ void MainWindow::StartManagedNetPlay()
     auto boot_session_data = std::make_unique<BootSessionData>();
     if (replay_controller_tag && replay_controller_profile && !replay_controller_tag->empty())
     {
-      const auto profile = Rollback::ParseBrawlControllerProfile(*replay_controller_tag,
-                                                                 *replay_controller_profile);
+      const auto profile =
+          Rollback::ParseBrawlControllerProfile(*replay_controller_tag, *replay_controller_profile);
       if (!profile)
       {
         FailManagedSession("The offline controller profile is invalid");
@@ -2514,8 +2513,8 @@ void MainWindow::StartManagedNetPlay()
         Rollback::GetNetplayReplayControllerTypes();
     for (int port = 0; port < SerialInterface::MAX_SI_CHANNELS; ++port)
     {
-      const bool has_player = port < replay_players &&
-                              port < static_cast<int>(replay_controller_types.size());
+      const bool has_player =
+          port < replay_players && port < static_cast<int>(replay_controller_types.size());
       const bool is_gamecube =
           has_player && replay_controller_types[port] == Rollback::ControllerType::GameCube;
       const bool is_wiimote =
@@ -2542,8 +2541,8 @@ void MainWindow::StartManagedNetPlay()
     std::vector<u64> replay_wii_titles;
     const std::string& replay_disc_path =
         has_base_disc ? *base_disc_path :
-        (!config_driven && (*game == "Project+" || *game == "project-plus" || *game == "Brawl" ||
-                            *game == "brawl")) ?
+        (!config_driven &&
+         (*game == "Project+" || *game == "project-plus" || *game == "Brawl" || *game == "brawl")) ?
                         *brawl_iso_path :
                         launch_path;
     const UICommon::GameFile replay_game(replay_disc_path);
@@ -2661,12 +2660,10 @@ void MainWindow::StartManagedNetPlay()
     // playback has no Gekko session, so it needs a real local port-one SI device for both the
     // automatic Z/A menu sequence and the user's live inputs. This current-run override is cleared
     // at shutdown and never changes Dolphin.ini.
-    const SerialInterface::SIDevices replay_si_device =
-        Config::Get(Config::GetInfoForSIDevice(0));
+    const SerialInterface::SIDevices replay_si_device = Config::Get(Config::GetInfoForSIDevice(0));
     if (!SerialInterface::SIDevice_IsGCController(replay_si_device))
     {
-      Config::SetCurrent(Config::GetInfoForSIDevice(0),
-                         SerialInterface::SIDEVICE_WIIU_ADAPTER);
+      Config::SetCurrent(Config::GetInfoForSIDevice(0), SerialInterface::SIDEVICE_WIIU_ADAPTER);
       NOTICE_LOG_FMT(NETPLAY,
                      "Managed native replay: temporarily attached local GameCube port 1 "
                      "to the adapter (configured SI device={})",
@@ -2677,8 +2674,8 @@ void MainWindow::StartManagedNetPlay()
     std::vector<Rollback::BrawlControllerProfile> replay_profiles;
     if (replay_controller_tag && replay_controller_profile && !replay_controller_tag->empty())
     {
-      const auto profile = Rollback::ParseBrawlControllerProfile(*replay_controller_tag,
-                                                                 *replay_controller_profile);
+      const auto profile =
+          Rollback::ParseBrawlControllerProfile(*replay_controller_tag, *replay_controller_profile);
       if (!profile)
       {
         FailManagedSession("The replay controller profile is invalid");
@@ -2847,6 +2844,10 @@ void MainWindow::StartManagedNetPlay()
   m_managed_session->compare_confirmed_ram = compare_ram_it != ticket.end() &&
                                              compare_ram_it->second.is<bool>() &&
                                              compare_ram_it->second.get<bool>();
+  const auto realtime_desync_it = ticket.find("realtime_desync_check");
+  m_managed_session->realtime_desync_check = realtime_desync_it != ticket.end() &&
+                                             realtime_desync_it->second.is<bool>() &&
+                                             realtime_desync_it->second.get<bool>();
   const auto remote_ram_match_it = ticket.find("remote_ram_match");
   m_managed_session->remote_ram_match = remote_ram_match_it != ticket.end() &&
                                         remote_ram_match_it->second.is<bool>() &&
@@ -2871,6 +2872,10 @@ void MainWindow::StartManagedNetPlay()
   m_managed_session->coarse_fifo_timing = coarse_fifo_it != ticket.end() &&
                                           coarse_fifo_it->second.is<bool>() &&
                                           coarse_fifo_it->second.get<bool>();
+  const auto unthrottled_test_it = ticket.find("unthrottled_test");
+  m_managed_session->unthrottled_test = unthrottled_test_it != ticket.end() &&
+                                         unthrottled_test_it->second.is<bool>() &&
+                                         unthrottled_test_it->second.get<bool>();
   const auto late_vi_guard_it = ticket.find("late_vi_guard");
   m_managed_session->late_vi_guard = late_vi_guard_it == ticket.end() ||
                                      !late_vi_guard_it->second.is<bool>() ||
@@ -2997,8 +3002,8 @@ void MainWindow::StartManagedNetPlay()
   std::optional<std::string> sd_card_path;
   // Game-config tickets name the boot file, and launchers also name the base disc they chain-load.
   // Tickets without a boot file use the built-in Brawl and Project+ selection below.
-  const bool config_driven = !m_managed_session->game_path.empty() ||
-                             m_managed_session->game.rfind("dolphin:", 0) == 0;
+  const bool config_driven =
+      !m_managed_session->game_path.empty() || m_managed_session->game.rfind("dolphin:", 0) == 0;
   if (config_driven)
   {
     const UICommon::GameFile custom_game(m_managed_session->game_path);
@@ -3124,7 +3129,8 @@ void MainWindow::StartManagedNetPlay()
   if (!selected_game_valid || !selected_game_registered)
   {
     const QString detail =
-        config_driven ? tr("The selected game could not be opened.") :
+        config_driven ?
+            tr("The selected game could not be opened.") :
         m_managed_session->game == "brawl" ?
             tr("vBrawl Netplay Launcher.dol was not found in this Dolphin user folder.") :
             tr("Project+ Netplay Launcher.dol was not found in this Dolphin user folder.");
@@ -3163,8 +3169,8 @@ void MainWindow::StartManagedNetPlay()
     Settings::Instance().ResetNetPlayServer(new NetPlay::NetPlayServer(
         0, false, m_netplay_dialog, NetPlay::NetTraversalConfig{false, {}, 0, 0},
         NetPlay::ManagedNetPlayHostConfig{m_managed_session->match_id,
-                                         m_managed_session->player_ids,
-                                         m_managed_session->session_fingerprint}));
+                                          m_managed_session->player_ids,
+                                          m_managed_session->session_fingerprint}));
     const auto server = Settings::Instance().GetNetPlayServer();
     if (!server || !server->is_connected)
     {
@@ -3369,11 +3375,13 @@ bool MainWindow::NetPlayJoin()
     rollback_options.native_stress = m_managed_session->native_stress;
     rollback_options.stress_interval = m_managed_session->stress_interval;
     rollback_options.compare_confirmed_ram = m_managed_session->compare_confirmed_ram;
+    rollback_options.realtime_desync_check = m_managed_session->realtime_desync_check;
     rollback_options.remote_ram_match = m_managed_session->remote_ram_match;
     rollback_options.compare_confirmed_video = m_managed_session->compare_confirmed_video;
     rollback_options.stop_ram_compare_on_mismatch = m_managed_session->stop_ram_compare_on_mismatch;
     rollback_options.deep_logging = m_managed_session->deep_logging;
     rollback_options.coarse_fifo_timing = m_managed_session->coarse_fifo_timing;
+    rollback_options.unthrottled_test = m_managed_session->unthrottled_test;
     rollback_options.late_vi_guard = m_managed_session->late_vi_guard;
     rollback_options.frame_boundary =
         static_cast<Rollback::FrameBoundary>(m_managed_session->frame_boundary);
@@ -3741,10 +3749,9 @@ void MainWindow::OnStopRecording()
       if (File::CreateFullPath(directory))
       {
         const std::string players = Config::Get(Config::MAIN_NETPLAY_REPLAY_PLAYERS);
-        const std::string replay_path =
-            directory + m_managed_session->match_id + "-p" +
-            std::to_string(m_managed_session->seat) + (players.empty() ? "" : " " + players) +
-            ".npr";
+        const std::string replay_path = directory + m_managed_session->match_id + "-p" +
+                                        std::to_string(m_managed_session->seat) +
+                                        (players.empty() ? "" : " " + players) + ".npr";
         saved = Rollback::SaveNetplayReplay(replay_path);
         if (saved)
           INFO_LOG_FMT(NETPLAY, "Saved managed Netplay Replay to {}", replay_path);

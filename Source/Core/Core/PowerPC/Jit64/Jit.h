@@ -274,6 +274,7 @@ public:
 
 private:
   void CompileInstruction(PPCAnalyst::CodeOp& op);
+  void ComputeDirtyMarkPlans(u32 num_instructions);
 
   bool HandleFunctionHooking(u32 address);
 
@@ -300,5 +301,6 @@ private:
   const bool m_im_here_debug = false;
   const bool m_im_here_log = false;
   std::map<u32, int> m_been_here;
+  std::vector<DirtyMarkPlan> m_dirty_mark_plans;
   std::unique_ptr<HostDisassembler> m_disassembler;
 };

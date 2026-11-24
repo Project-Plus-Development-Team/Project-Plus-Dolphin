@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <span>
 #include <tuple>
 
@@ -17,6 +18,31 @@ enum
   TMEM_LINE_SIZE = 32,
 };
 alignas(16) extern std::array<u8, TMEM_SIZE> s_tex_mem;
+
+// Page-versioned snapshot of the 1 MB s_tex_mem backing store for split dual-core rollback.
+// Unwritten pages stay null (representing zero bytes) and unmodified pages share immutable 4 KB
+// blocks across slots on the GPU thread instead of copying 1 MB per frame/load.
+struct RollbackTmemPage
+{
+  static constexpr std::size_t SIZE = 4096;
+  alignas(16) std::array<u8, SIZE> data;
+};
+
+struct RollbackTmemSnapshot
+{
+  static constexpr std::size_t PAGE_SHIFT = 12;
+  static constexpr std::size_t PAGE_SIZE = RollbackTmemPage::SIZE;
+  static constexpr std::size_t PAGE_COUNT = TMEM_SIZE / PAGE_SIZE;
+
+  std::array<u64, PAGE_COUNT> page_gen{};
+  std::array<std::shared_ptr<const RollbackTmemPage>, PAGE_COUNT> pages;
+};
+
+void TexDecoder_MarkTmemDirty(u32 offset, u32 size);
+void TexDecoder_MarkAllTmemDirty();
+void TexDecoder_ResetTmemDirty();
+void TexDecoder_SaveRollbackTmem(RollbackTmemSnapshot* snapshot);
+void TexDecoder_LoadRollbackTmem(const RollbackTmemSnapshot& snapshot);
 
 enum class TextureFormat
 {

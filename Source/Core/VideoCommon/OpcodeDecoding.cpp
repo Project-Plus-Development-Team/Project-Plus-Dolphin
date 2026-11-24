@@ -30,6 +30,7 @@
 #include "VideoCommon/VideoState.h"
 #include "VideoCommon/XFMemory.h"
 #include "VideoCommon/XFStateManager.h"
+#include "VideoCommon/XFStructs.h"
 
 namespace OpcodeDecoder
 {
@@ -276,5 +277,103 @@ u8* RunFifo(DataReader src, u32* cycles)
 
 template u8* RunFifo<true>(DataReader src, u32* cycles);
 template u8* RunFifo<false>(DataReader src, u32* cycles);
+
+namespace
+{
+class SkipRenderCallback final : public Callback
+{
+public:
+  SkipRenderCallback() { m_vat_dirty = BitSet8::AllTrue(CP_NUM_VAT_REG); }
+
+  OPCODE_CALLBACK(void OnXF(u16 address, u8 count, const u8* data))
+  {
+    LoadXFRegSkipRender(address, count, data);
+  }
+  OPCODE_CALLBACK(void OnCP(u8 command, u32 value))
+  {
+    const u8 sub_command = command & CP_COMMAND_MASK;
+    if (sub_command == MATINDEX_A)
+    {
+      VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+      Core::System::GetInstance().GetXFStateManager().SetTexMatrixChangedA(value);
+    }
+    else if (sub_command == MATINDEX_B)
+    {
+      VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+      Core::System::GetInstance().GetXFStateManager().SetTexMatrixChangedB(value);
+    }
+    else if (sub_command == VCD_LO || sub_command == VCD_HI)
+    {
+      VertexLoaderManager::g_main_vat_dirty = BitSet8::AllTrue(CP_NUM_VAT_REG);
+      VertexLoaderManager::g_bases_dirty = true;
+      VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+      m_vat_dirty = BitSet8::AllTrue(CP_NUM_VAT_REG);
+    }
+    else if (sub_command == CP_VAT_REG_A || sub_command == CP_VAT_REG_B ||
+             sub_command == CP_VAT_REG_C)
+    {
+      const u8 vat = command & CP_VAT_MASK;
+      VertexLoaderManager::g_main_vat_dirty[vat] = true;
+      VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+      m_vat_dirty[vat] = true;
+    }
+    else if (sub_command == ARRAY_BASE)
+    {
+      VertexLoaderManager::g_bases_dirty = true;
+    }
+    g_main_cp_state.LoadCPReg(command, value);
+  }
+  OPCODE_CALLBACK(void OnBP(u8 command, u32 value)) { LoadBPReg(command, value, 0); }
+  OPCODE_CALLBACK(void OnIndexedLoad(CPArray array, u32 index, u16 address, u8 size))
+  {
+    LoadIndexedXFSkipRender(array, index, address, size);
+  }
+  OPCODE_CALLBACK(void OnPrimitiveCommand(OpcodeDecoder::Primitive, u8, u32, u16, const u8*)) {}
+  OPCODE_CALLBACK_NOINLINE(void OnDisplayList(u32 address, u32 size))
+  {
+    if (m_in_display_list)
+      return;
+    m_in_display_list = true;
+    auto& memory = Core::System::GetInstance().GetMemory();
+    const u8* const start_address = memory.GetPointerForRangeReadOnly(address, size);
+    if (start_address != nullptr)
+      Run(start_address, size, *this);
+    m_in_display_list = false;
+  }
+  OPCODE_CALLBACK(void OnNop(u32)) {}
+  OPCODE_CALLBACK(void OnUnknown(u8 opcode, const u8* data))
+  {
+    if (static_cast<Opcode>(opcode) != Opcode::GX_CMD_UNKNOWN_METRICS &&
+        static_cast<Opcode>(opcode) != Opcode::GX_CMD_INVL_VC)
+    {
+      Core::System::GetInstance().GetCommandProcessor().HandleUnknownOpcode(opcode, data, false);
+    }
+  }
+  OPCODE_CALLBACK(void OnCommand(const u8*, u32)) {}
+  OPCODE_CALLBACK(CPState& GetCPState()) { return g_main_cp_state; }
+  OPCODE_CALLBACK(u32 GetVertexSize(u8 vat))
+  {
+    if (m_vat_dirty[vat])
+    {
+      m_vertex_sizes[vat] =
+          VertexLoaderBase::GetVertexSize(g_main_cp_state.vtx_desc, g_main_cp_state.vtx_attr[vat]);
+      m_vat_dirty[vat] = false;
+    }
+    return m_vertex_sizes[vat];
+  }
+
+  std::array<u32, CP_NUM_VAT_REG> m_vertex_sizes{};
+  BitSet8 m_vat_dirty{};
+  bool m_in_display_list = false;
+};
+}  // namespace
+
+u8* RunFifoSkipRender(DataReader src)
+{
+  SkipRenderCallback callback;
+  const u32 size = Run(src.GetPointer(), static_cast<u32>(src.size()), callback);
+  src.Skip(size);
+  return src.GetPointer();
+}
 
 }  // namespace OpcodeDecoder

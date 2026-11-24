@@ -15,3 +15,6 @@ std::pair<std::string, std::string> GetXFTransferInfo(u16 base_address, u8 trans
                                                       const u8* data);
 std::pair<std::string, std::string> GetXFIndexedLoadInfo(CPArray array, u32 index, u16 address,
                                                          u8 size);
+
+void LoadXFRegSkipRender(u16 base_address, u8 transfer_size, const u8* data);
+void LoadIndexedXFSkipRender(CPArray array, u32 index, u16 address, u8 size);

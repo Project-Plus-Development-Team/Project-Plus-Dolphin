@@ -518,6 +518,7 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
     // Spawn the GPU thread.
     std::thread gpu_thread{[&] {
       Common::SetCurrentThreadName("Video thread");
+      Common::PreferPerformanceCoresForCurrentThread();
 
       const bool is_init = init_video();
       init_from_thread.set_value(is_init);
@@ -578,6 +579,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   }};
 
   Common::SetCurrentThreadName("Emuthread - Starting");
+  Common::PreferPerformanceCoresForCurrentThread();
 
   // This will become the CPU thread.
   DeclareAsCPUThread();

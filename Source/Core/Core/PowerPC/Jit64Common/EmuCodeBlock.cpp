@@ -156,6 +156,76 @@ void EmuCodeBlock::EmitJITDirtyBitmapUpdate(X64Reg reg_addr, s32 offset, u32 siz
   // RSCRATCH and RSCRATCH2 are normally dead here. Preserve them only when they carry the store's
   // address/value; preserve allocatable RSCRATCH_EXTRA only when the register cache says it is live.
   registers_to_preserve |= BitSet32{static_cast<int>(reg_addr)};
+  const bool tracking_active = bitmap.IsEnabled();
+  const bool have_fake_vmem = m_jit.m_system.GetMemory().GetFakeVMEM() != nullptr;
+
+  // Compact active Wii fast path: addresses rollback_dirty_entries directly via RPPCSTATE (RBP),
+  // avoiding RSCRATCH2/RSCRATCH_EXTRA spills and 10-byte movabs immediates, and moves the rare
+  // unaligned 16-bit mark to far_code to keep the near L1 I-cache footprint minimal.
+  if (tracking_active && !have_fake_vmem && size <= 8)
+  {
+    const bool use_ppcstate_rel =
+        bitmap.entries == m_jit.m_ppc_state.rollback_dirty_entries.data();
+    const s32 entries_disp = PPCSTATE_OFF(rollback_dirty_entries);
+    const bool preserve_scratch = registers_to_preserve[RSCRATCH];
+    const bool preserve_scratch2 = !use_ppcstate_rel && registers_to_preserve[RSCRATCH2];
+    if (preserve_scratch)
+      PUSH(RSCRATCH);
+    if (preserve_scratch2)
+      PUSH(RSCRATCH2);
+
+    if (offset != 0)
+      LEA(32, RSCRATCH, MDisp(reg_addr, offset));
+    else if (reg_addr != RSCRATCH)
+      MOV(32, R(RSCRATCH), R(reg_addr));
+
+    AND(32, R(RSCRATCH), Imm32(0x1FFFFFFFu));
+    if (!use_ppcstate_rel)
+      MOV(64, R(RSCRATCH2), Imm64(reinterpret_cast<u64>(bitmap.entries)));
+    const auto dirty_byte_op = [&] {
+      return use_ppcstate_rel ? MComplex(RPPCSTATE, RSCRATCH, SCALE_1, entries_disp) :
+                                MRegSum(RSCRATCH2, RSCRATCH);
+    };
+
+    if (size == 1)
+    {
+      SHR(32, R(RSCRATCH), Imm8(Rollback::DIRTY_PAGE_SHIFT));
+      MOV(8, dirty_byte_op(), Imm8(1));
+    }
+    else if (m_far_code.Enabled())
+    {
+      TEST(8, R(RSCRATCH), Imm8(static_cast<u8>(size - 1)));
+      FixupBranch unaligned = J_CC(CC_NZ, Jump::Near);
+      SHR(32, R(RSCRATCH), Imm8(Rollback::DIRTY_PAGE_SHIFT));
+      MOV(8, dirty_byte_op(), Imm8(1));
+      SwitchToFarCode();
+      SetJumpTarget(unaligned);
+      SHR(32, R(RSCRATCH), Imm8(Rollback::DIRTY_PAGE_SHIFT));
+      MOV(16, dirty_byte_op(), Imm16(0x0101));
+      FixupBranch done = J(Jump::Near);
+      SwitchToNearCode();
+      SetJumpTarget(done);
+    }
+    else
+    {
+      TEST(8, R(RSCRATCH), Imm8(static_cast<u8>(size - 1)));
+      FixupBranch unaligned = J_CC(CC_NZ, Jump::Short);
+      SHR(32, R(RSCRATCH), Imm8(Rollback::DIRTY_PAGE_SHIFT));
+      MOV(8, dirty_byte_op(), Imm8(1));
+      FixupBranch done = J(Jump::Short);
+      SetJumpTarget(unaligned);
+      SHR(32, R(RSCRATCH), Imm8(Rollback::DIRTY_PAGE_SHIFT));
+      MOV(16, dirty_byte_op(), Imm16(0x0101));
+      SetJumpTarget(done);
+    }
+
+    if (preserve_scratch2)
+      POP(RSCRATCH2);
+    if (preserve_scratch)
+      POP(RSCRATCH);
+    return;
+  }
+
   const bool preserve_scratch = registers_to_preserve[RSCRATCH];
   const bool preserve_scratch2 = registers_to_preserve[RSCRATCH2];
   const bool preserve_extra = size > 1 && registers_to_preserve[RSCRATCH_EXTRA];
@@ -173,8 +243,6 @@ void EmuCodeBlock::EmitJITDirtyBitmapUpdate(X64Reg reg_addr, s32 offset, u32 siz
   if (size > 1)
     MOV(32, R(RSCRATCH_EXTRA), R(RSCRATCH));
 
-  const bool tracking_active = bitmap.IsEnabled();
-  const bool have_fake_vmem = m_jit.m_system.GetMemory().GetFakeVMEM() != nullptr;
   const bool optimized_gc_path = tracking_active && have_fake_vmem;
   constexpr X64Reg bitmap_base = RSCRATCH2;
   if (!optimized_gc_path)
@@ -243,9 +311,8 @@ void EmuCodeBlock::EmitJITDirtyBitmapUpdate(X64Reg reg_addr, s32 offset, u32 siz
   // store can overlap that address work. Only the active GC FakeVMEM path needs RDX temporarily.
   if (!optimized_gc_path)
   {
-    MOV(8, MComplex(bitmap_base, RSCRATCH, SCALE_1,
-                    static_cast<s32>(offsetof(Rollback::JITDirtyBitmap, entries))),
-        Imm8(1));
+    MOV(64, R(bitmap_base), Imm64(reinterpret_cast<u64>(bitmap.entries)));
+    MOV(8, MRegSum(bitmap_base, RSCRATCH), Imm8(1));
   }
 
   if (size > 1)
@@ -258,19 +325,15 @@ void EmuCodeBlock::EmitJITDirtyBitmapUpdate(X64Reg reg_addr, s32 offset, u32 siz
 
   if (optimized_gc_path)
   {
-    MOV(64, R(bitmap_base), Imm64(reinterpret_cast<u64>(&bitmap)));
-    MOV(8, MComplex(bitmap_base, RSCRATCH, SCALE_1,
-                    static_cast<s32>(offsetof(Rollback::JITDirtyBitmap, entries))),
-        Imm8(1));
+    MOV(64, R(bitmap_base), Imm64(reinterpret_cast<u64>(bitmap.entries)));
+    MOV(8, MRegSum(bitmap_base, RSCRATCH), Imm8(1));
   }
 
   if (size > 1)
   {
     CMP(32, R(RSCRATCH_EXTRA), R(RSCRATCH));
     const FixupBranch same_page = J_CC(CC_E, Jump::Near);
-    MOV(8, MComplex(bitmap_base, RSCRATCH_EXTRA, SCALE_1,
-                    static_cast<s32>(offsetof(Rollback::JITDirtyBitmap, entries))),
-        Imm8(1));
+    MOV(8, MRegSum(bitmap_base, RSCRATCH_EXTRA), Imm8(1));
     SetJumpTarget(same_page);
   }
 
@@ -285,23 +348,64 @@ void EmuCodeBlock::EmitJITDirtyBitmapUpdate(X64Reg reg_addr, s32 offset, u32 siz
     POP(RSCRATCH);
 }
 
+void EmuCodeBlock::EmitJITDirtyBitmapSpan(X64Reg reg_addr, s32 span_lo, s32 span_hi,
+                                          BitSet32 registers_to_preserve)
+{
+  ASSERT(span_hi >= span_lo && (span_hi - span_lo) < static_cast<s32>(Rollback::DIRTY_PAGE_SIZE));
+  auto& bitmap = Rollback::JITDirtyBitmap::Get();
+  if (!bitmap.ShouldEmitUpdates())
+    return;
+
+  if (!bitmap.IsEnabled() || m_jit.m_system.GetMemory().GetFakeVMEM() != nullptr)
+  {
+    EmitJITDirtyBitmapUpdate(reg_addr, span_lo, static_cast<u32>(span_hi - span_lo + 1),
+                             registers_to_preserve);
+    return;
+  }
+
+  const bool use_ppcstate_rel =
+      bitmap.entries == m_jit.m_ppc_state.rollback_dirty_entries.data();
+  const s32 entries_disp = PPCSTATE_OFF(rollback_dirty_entries);
+  const X64Reg tmp = (reg_addr == RSCRATCH) ? RSCRATCH2 : RSCRATCH;
+  const X64Reg base_reg = (tmp == RSCRATCH) ? RSCRATCH2 : RSCRATCH;
+  const bool preserve_tmp = registers_to_preserve[tmp];
+  const bool preserve_base = !use_ppcstate_rel && registers_to_preserve[base_reg];
+  if (preserve_tmp)
+    PUSH(tmp);
+  if (preserve_base)
+    PUSH(base_reg);
+
+  if (!use_ppcstate_rel)
+    MOV(64, R(base_reg), Imm64(reinterpret_cast<u64>(bitmap.entries)));
+  const auto emit_point = [&](s32 off) {
+    if (off != 0)
+      LEA(32, tmp, MDisp(reg_addr, off));
+    else
+      MOV(32, R(tmp), R(reg_addr));
+    AND(32, R(tmp), Imm32(0x1FFFFFFFu));
+    SHR(32, R(tmp), Imm8(Rollback::DIRTY_PAGE_SHIFT));
+    MOV(8,
+        use_ppcstate_rel ? MComplex(RPPCSTATE, tmp, SCALE_1, entries_disp) :
+                           MRegSum(base_reg, tmp),
+        Imm8(1));
+  };
+
+  emit_point(span_lo);
+  if (span_hi != span_lo)
+    emit_point(span_hi);
+
+  if (preserve_base)
+    POP(base_reg);
+  if (preserve_tmp)
+    POP(tmp);
+}
+
 void EmuCodeBlock::EmitJITDirtyBitmapUpdate(u32 address, u32 size, X64Reg value_reg)
 {
   ASSERT(size != 0);
   auto& bitmap = Rollback::JITDirtyBitmap::Get();
   if (!bitmap.ShouldEmitUpdates())
     return;
-
-  // Pick the always-scratch register that does not contain the value being stored.
-  const X64Reg scratch = value_reg == RSCRATCH ? RSCRATCH2 : RSCRATCH;
-  MOV(64, R(scratch), Imm64(reinterpret_cast<u64>(&bitmap)));
-  std::optional<FixupBranch> tracking_disabled;
-  if (!bitmap.IsEnabled())
-  {
-    CMP(8, MDisp(scratch, static_cast<s32>(offsetof(Rollback::JITDirtyBitmap, tracking_enabled))),
-        Imm8(0));
-    tracking_disabled = J_CC(CC_E, Jump::Near);
-  }
 
   const auto canonicalize = [this](u32 value) {
     auto& memory = m_jit.m_system.GetMemory();
@@ -316,26 +420,48 @@ void EmuCodeBlock::EmitJITDirtyBitmapUpdate(u32 address, u32 size, X64Reg value_
   const u32 first_page = canonicalize(address) / Rollback::DIRTY_PAGE_SIZE;
   const u32 last_page =
       canonicalize(address + size - 1) / Rollback::DIRTY_PAGE_SIZE;
-  MOV(8, MDisp(scratch, static_cast<s32>(offsetof(Rollback::JITDirtyBitmap, entries) + first_page)),
-      Imm8(1));
-  if (last_page != first_page)
+
+  if (bitmap.IsEnabled() && bitmap.entries == m_jit.m_ppc_state.rollback_dirty_entries.data())
   {
-    MOV(8, MDisp(scratch, static_cast<s32>(offsetof(Rollback::JITDirtyBitmap, entries) + last_page)),
-        Imm8(1));
+    const s32 entries_disp = PPCSTATE_OFF(rollback_dirty_entries);
+    MOV(8, MDisp(RPPCSTATE, entries_disp + static_cast<s32>(first_page)), Imm8(1));
+    if (last_page != first_page)
+      MOV(8, MDisp(RPPCSTATE, entries_disp + static_cast<s32>(last_page)), Imm8(1));
+    return;
   }
+
+  // Pick the always-scratch register that does not contain the value being stored.
+  const X64Reg scratch = value_reg == RSCRATCH ? RSCRATCH2 : RSCRATCH;
+  std::optional<FixupBranch> tracking_disabled;
+  if (!bitmap.IsEnabled())
+  {
+    MOV(64, R(scratch), Imm64(reinterpret_cast<u64>(&bitmap)));
+    CMP(8, MDisp(scratch, static_cast<s32>(offsetof(Rollback::JITDirtyBitmap, tracking_enabled))),
+        Imm8(0));
+    tracking_disabled = J_CC(CC_E, Jump::Near);
+  }
+
+  MOV(64, R(scratch), Imm64(reinterpret_cast<u64>(bitmap.entries)));
+  MOV(8, MDisp(scratch, static_cast<s32>(first_page)), Imm8(1));
+  if (last_page != first_page)
+    MOV(8, MDisp(scratch, static_cast<s32>(last_page)), Imm8(1));
 
   if (tracking_disabled)
     SetJumpTarget(*tracking_disabled);
 }
 
 void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int accessSize, s32 offset,
-                                       bool swap, MovInfo* info, BitSet32 registers_in_use)
+                                       bool swap, MovInfo* info, BitSet32 registers_in_use,
+                                       bool skip_dirty_mark)
 {
   // Before info is taken, so the bitmap update stays inside the backpatched region. The slow path
   // that a fault backpatches to marks the page itself.
-  if (reg_value.IsSimpleReg())
-    registers_in_use |= BitSet32{static_cast<int>(reg_value.GetSimpleReg())};
-  EmitJITDirtyBitmapUpdate(reg_addr, offset, static_cast<u32>(accessSize >> 3), registers_in_use);
+  if (!skip_dirty_mark)
+  {
+    if (reg_value.IsSimpleReg())
+      registers_in_use |= BitSet32{static_cast<int>(reg_value.GetSimpleReg())};
+    EmitJITDirtyBitmapUpdate(reg_addr, offset, static_cast<u32>(accessSize >> 3), registers_in_use);
+  }
 
   if (info)
   {
@@ -362,9 +488,10 @@ void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int acc
 
 void EmuCodeBlock::UnsafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize,
                                        s32 offset, bool swap, Gen::MovInfo* info,
-                                       BitSet32 registers_in_use)
+                                       BitSet32 registers_in_use, bool skip_dirty_mark)
 {
-  UnsafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, swap, info, registers_in_use);
+  UnsafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, swap, info, registers_in_use,
+                      skip_dirty_mark);
 }
 
 bool EmuCodeBlock::UnsafeLoadToReg(X64Reg reg_value, OpArg opAddress, int accessSize, s32 offset,
@@ -703,13 +830,39 @@ void EmuCodeBlock::SafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int acces
   // set the correct immediate format
   reg_value = FixImmediate(accessSize, reg_value);
 
+  const DirtyMarkPlan dirty_plan = m_pending_dirty_mark_plan;
+  const int dirty_gpr = m_pending_dirty_mark_gpr;
+  ClearPendingDirtyMarkPlan();
+
   auto& js = m_jit.js;
   if (m_jit.jo.fastmem && !(flags & (SAFE_LOADSTORE_NO_FASTMEM | SAFE_LOADSTORE_NO_UPDATE_PC)) &&
       !force_slow_access)
   {
+    bool skip_dirty_mark = false;
+    if (dirty_gpr >= 0 && dirty_gpr < 32)
+    {
+      if (dirty_plan.action == DirtyMarkAction::Span)
+      {
+        // Emit the coalesced span mark BEFORE backpatchStart so even if this first store is later
+        // backpatched, the span mark still executes and covers all subsequent coalesced stores.
+        BitSet32 preserve = registersInUse;
+        preserve |= BitSet32{static_cast<int>(reg_addr)};
+        if (reg_value.IsSimpleReg())
+          preserve |= BitSet32{static_cast<int>(reg_value.GetSimpleReg())};
+        EmitJITDirtyBitmapSpan(reg_addr, dirty_plan.span_lo, dirty_plan.span_hi, preserve);
+        m_dirty_epoch_emitted[dirty_gpr] = true;
+        skip_dirty_mark = true;
+      }
+      else if (dirty_plan.action == DirtyMarkAction::Skip && m_dirty_epoch_emitted[dirty_gpr])
+      {
+        skip_dirty_mark = true;
+      }
+    }
+
     u8* backpatchStart = GetWritableCodePtr();
     MovInfo mov;
-    UnsafeWriteRegToReg(reg_value, reg_addr, accessSize, offset, swap, &mov, registersInUse);
+    UnsafeWriteRegToReg(reg_value, reg_addr, accessSize, offset, swap, &mov, registersInUse,
+                        skip_dirty_mark);
     TrampolineInfo& info = m_back_patch_info[mov.address];
     info.pc = js.compilerPC;
     info.nonAtomicSwapStoreSrc = mov.nonAtomicSwapStore ? mov.nonAtomicSwapStoreSrc : INVALID_REG;

@@ -48,6 +48,7 @@
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
+#include "Core/Rollback/DirtyBitmap.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
@@ -980,6 +981,117 @@ bool Jit64::SetEmitterStateToFreeCodeRegion()
   return true;
 }
 
+void Jit64::ComputeDirtyMarkPlans(u32 num_instructions)
+{
+  m_dirty_mark_plans.clear();
+  ResetDirtyMarkBlockState();
+
+  auto& bitmap = Rollback::JITDirtyBitmap::Get();
+  if (!jo.fastmem || jo.memcheck || !bitmap.ShouldEmitUpdates() || !bitmap.IsEnabled() ||
+      m_system.GetMemory().GetFakeVMEM() != nullptr)
+  {
+    return;
+  }
+
+  m_dirty_mark_plans.assign(num_instructions, DirtyMarkPlan{});
+
+  struct Epoch
+  {
+    int first_idx = -1;
+    s32 min_off = 0;
+    s32 max_off = 0;
+    int count = 0;
+  };
+  std::array<Epoch, 32> epochs{};
+
+  const auto finalize_epoch = [&](int reg) {
+    Epoch& e = epochs[reg];
+    if (e.first_idx >= 0 && e.count >= 2)
+    {
+      m_dirty_mark_plans[e.first_idx] =
+          DirtyMarkPlan{DirtyMarkAction::Span, e.min_off, e.max_off};
+    }
+    e = {};
+  };
+
+  const auto finalize_all = [&] {
+    for (int reg = 1; reg < 32; ++reg)
+      finalize_epoch(reg);
+  };
+
+  for (u32 i = 0; i < num_instructions; ++i)
+  {
+    const PPCAnalyst::CodeOp& op = m_code_buffer[i];
+    if (!op.skip)
+    {
+      u32 store_size = 0;
+      switch (op.inst.OPCD)
+      {
+      case 36:  // stw
+      case 52:  // stfs
+        store_size = 4;
+        break;
+      case 38:  // stb
+        store_size = 1;
+        break;
+      case 44:  // sth
+        store_size = 2;
+        break;
+      case 54:  // stfd
+        store_size = 8;
+        break;
+      default:
+        break;
+      }
+
+      const int ra = op.inst.RA;
+      if (store_size != 0 && ra != 0)
+      {
+        const s32 off = static_cast<s32>(static_cast<s16>(op.inst.SIMM_16));
+        const s32 lo = off;
+        const s32 hi = off + static_cast<s32>(store_size) - 1;
+        Epoch& e = epochs[ra];
+        if (e.first_idx < 0)
+        {
+          e = Epoch{static_cast<int>(i), lo, hi, 1};
+        }
+        else
+        {
+          const s32 new_min = std::min(e.min_off, lo);
+          const s32 new_max = std::max(e.max_off, hi);
+          if (new_max - new_min < static_cast<s32>(Rollback::DIRTY_PAGE_SIZE))
+          {
+            e.min_off = new_min;
+            e.max_off = new_max;
+            ++e.count;
+            m_dirty_mark_plans[i].action = DirtyMarkAction::Skip;
+          }
+          else
+          {
+            finalize_epoch(ra);
+            e = Epoch{static_cast<int>(i), lo, hi, 1};
+          }
+        }
+      }
+    }
+
+    if (op.canEndBlock)
+    {
+      finalize_all();
+    }
+    else if (op.regsOut)
+    {
+      for (int reg : op.regsOut)
+      {
+        if (reg > 0)
+          finalize_epoch(reg);
+      }
+    }
+  }
+
+  finalize_all();
+}
+
 bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 {
   js.firstFPInstructionFound = false;
@@ -1059,6 +1171,8 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   {
     IntializeSpeculativeConstants();
   }
+
+  ComputeDirtyMarkPlans(code_block.m_num_instructions);
 
   // Translate instructions
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
@@ -1197,6 +1311,13 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
         js.firstFPInstructionFound = true;
       }
 
+      ClearPendingDirtyMarkPlan();
+      if (i < m_dirty_mark_plans.size() &&
+          m_dirty_mark_plans[i].action != DirtyMarkAction::Normal)
+      {
+        SetPendingDirtyMarkPlan(op.inst.RA, m_dirty_mark_plans[i]);
+      }
+
       if (bJITRegisterCacheOff)
       {
         gpr.Flush();
@@ -1250,6 +1371,17 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
           if (constant_propagation_result.compute_rc)
             FinalizeImmediateRC(constant_propagation_result.gpr_value);
         }
+      }
+
+      ClearPendingDirtyMarkPlan();
+      if (op.canEndBlock)
+      {
+        ClearAllDirtyEpochsEmitted();
+      }
+      else if (op.regsOut)
+      {
+        for (int reg : op.regsOut)
+          ClearDirtyEpochEmitted(reg);
       }
 
       js.fpr_is_store_safe = op.fprIsStoreSafeAfterInst;

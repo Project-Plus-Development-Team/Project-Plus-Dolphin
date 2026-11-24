@@ -4,6 +4,8 @@
 #include "Core/Rollback/DirtyPages.h"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -118,6 +120,70 @@ u32 PhysicalOf(const Area& area, std::size_t page_in_area)
   return area.physical_address + static_cast<u32>(page_in_area * PAGE);
 }
 
+bool PagesDiffer(const u8* live, const u8* mirror)
+{
+#if defined(_M_X86_64) || defined(__x86_64__)
+  static_assert(PAGE % 64 == 0);
+  const __m128i zero = _mm_setzero_si128();
+  for (std::size_t off = 0; off < PAGE; off += 64)
+  {
+    const __m128i d0 = _mm_xor_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(live + off)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(mirror + off)));
+    const __m128i d1 = _mm_xor_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(live + off + 16)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(mirror + off + 16)));
+    const __m128i d2 = _mm_xor_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(live + off + 32)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(mirror + off + 32)));
+    const __m128i d3 = _mm_xor_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(live + off + 48)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(mirror + off + 48)));
+    const __m128i any = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) != 0xFFFF)
+      return true;
+  }
+  return false;
+#else
+  return std::memcmp(live, mirror, PAGE) != 0;
+#endif
+}
+
+template <typename Fn>
+void ForEachMarkedPage(JITDirtyBitmap& bitmap, std::size_t first_bitmap_page, std::size_t pages,
+                       bool clear_marked, Fn&& fn)
+{
+  u8* const base = bitmap.entries + first_bitmap_page;
+  std::size_t i = 0;
+#if defined(_M_X86_64) || defined(__x86_64__)
+  const __m128i zero = _mm_setzero_si128();
+  for (; i + 16 <= pages; i += 16)
+  {
+    const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + i));
+    unsigned int mask =
+        static_cast<unsigned int>(~_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero))) & 0xFFFFu;
+    if (mask == 0)
+      continue;
+    if (clear_marked)
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(base + i), zero);
+    while (mask != 0)
+    {
+      const unsigned int bit = static_cast<unsigned int>(std::countr_zero(mask));
+      mask &= mask - 1;
+      fn(i + bit);
+    }
+  }
+#endif
+  for (; i < pages; ++i)
+  {
+    if (base[i] == 0)
+      continue;
+    if (clear_marked)
+      base[i] = 0;
+    fn(i);
+  }
+}
+
 bool CacheLineDiffers(const u8* live, const u8* contents)
 {
 #if defined(_M_X86_64) || defined(__x86_64__)
@@ -221,23 +287,24 @@ void CommitDirtyPages(Tracker& t, s64 frame)
 
   if (t.parallel_compare && !t.force_full_scan)
   {
+    std::atomic_thread_fence(std::memory_order_acquire);
     t.dirty_candidates.clear();
     for (std::size_t a = 0; a < t.areas.size(); ++a)
     {
       const Area& area = t.areas[a];
       const std::size_t pages = area.size / PAGE;
       const std::size_t first_bitmap_page = area.physical_address / PAGE;
-      for (std::size_t i = 0; i < pages; ++i)
-      {
-        const std::size_t bitmap_page = first_bitmap_page + i;
-        if (!bitmap.Load(bitmap_page) || !bitmap.Consume(bitmap_page))
-          continue;
-        ++t.counters.dirty_pages;
-        ++t.last_commit_timings.marked_pages;
-        t.dirty_candidates.push_back(
-            {t.area_first_page[a] + i, area.alias + i * PAGE, t.mirrors[a].data() + i * PAGE});
-      }
+      const std::size_t area_base_page = t.area_first_page[a];
+      u8* const mirror_base = t.mirrors[a].data();
+      ForEachMarkedPage(bitmap, first_bitmap_page, pages, /*clear_marked=*/true,
+                        [&](std::size_t i) {
+                          ++t.counters.dirty_pages;
+                          ++t.last_commit_timings.marked_pages;
+                          t.dirty_candidates.push_back(
+                              {area_base_page + i, area.alias + i * PAGE, mirror_base + i * PAGE});
+                        });
     }
+    std::atomic_thread_fence(std::memory_order_release);
 
     const auto compare_start = profile ? std::chrono::steady_clock::now() :
                                          std::chrono::steady_clock::time_point{};
@@ -258,8 +325,7 @@ void CommitDirtyPages(Tracker& t, s64 frame)
                     for (std::size_t i = begin; i < end; ++i)
                     {
                       const DirtyCandidate& candidate = t.dirty_candidates[i];
-                      t.changed_candidates[i] =
-                          std::memcmp(candidate.live, candidate.mirror, PAGE) != 0;
+                      t.changed_candidates[i] = PagesDiffer(candidate.live, candidate.mirror);
                     }
                   }));
             }
@@ -342,58 +408,67 @@ void CommitDirtyPages(Tracker& t, s64 frame)
     return;
   }
 
-  for (std::size_t a = 0; a < t.areas.size(); ++a)
-  {
-    const Area& area = t.areas[a];
-    const std::size_t pages = area.size / PAGE;
-    const std::size_t first_bitmap_page = area.physical_address / PAGE;
-    for (std::size_t i = 0; i < pages; ++i)
+  const auto process_dirty_page = [&](std::size_t a, const Area& area, std::size_t i) {
+    ++t.counters.dirty_pages;
+    ++t.last_commit_timings.marked_pages;
+    u8* const live = area.alias + i * PAGE;
+    u8* const mirror = t.mirrors[a].data() + i * PAGE;
+    const auto compare_start =
+        profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool differs = PagesDiffer(live, mirror);
+    if (profile)
     {
-      const std::size_t bitmap_page = first_bitmap_page + i;
-      // Clean pages dominate. Avoid an atomic read-modify-write unless the cheap load observes a
-      // mark; a mark racing after a clean load remains set for the next snapshot.
-      if (!t.force_full_scan &&
-          (!bitmap.Load(bitmap_page) || !bitmap.Consume(bitmap_page)))
-        continue;
-      ++t.counters.dirty_pages;
-      ++t.last_commit_timings.marked_pages;
-      u8* const live = area.alias + i * PAGE;
-      u8* const mirror = t.mirrors[a].data() + i * PAGE;
-      const auto compare_start = profile ? std::chrono::steady_clock::now() :
-                                           std::chrono::steady_clock::time_point{};
-      const bool differs = std::memcmp(live, mirror, PAGE) != 0;
-      if (profile)
-      {
-        t.last_commit_timings.compare_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                       compare_start)
-                .count();
-      }
-      if (!differs)
-        continue;
-      ++t.last_commit_timings.changed_pages;
-      const auto record_start = profile ? std::chrono::steady_clock::now() :
-                                          std::chrono::steady_clock::time_point{};
-      if (t.log->Record(t.area_first_page[a] + i, mirror))
-        ++t.counters.pages_recorded;
-      if (profile)
-      {
-        t.last_commit_timings.undo_log_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                       record_start)
-                .count();
-      }
-      const auto mirror_start = profile ? std::chrono::steady_clock::now() :
-                                          std::chrono::steady_clock::time_point{};
-      std::memcpy(mirror, live, PAGE);
-      if (profile)
-      {
-        t.last_commit_timings.mirror_copy_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                       mirror_start)
-                .count();
-      }
+      t.last_commit_timings.compare_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                     compare_start)
+              .count();
     }
+    if (!differs)
+      return;
+    ++t.last_commit_timings.changed_pages;
+    const auto record_start =
+        profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (t.log->Record(t.area_first_page[a] + i, mirror))
+      ++t.counters.pages_recorded;
+    if (profile)
+    {
+      t.last_commit_timings.undo_log_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - record_start)
+              .count();
+    }
+    const auto mirror_start =
+        profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::memcpy(mirror, live, PAGE);
+    if (profile)
+    {
+      t.last_commit_timings.mirror_copy_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mirror_start)
+              .count();
+    }
+  };
+
+  if (t.force_full_scan)
+  {
+    for (std::size_t a = 0; a < t.areas.size(); ++a)
+    {
+      const Area& area = t.areas[a];
+      const std::size_t pages = area.size / PAGE;
+      for (std::size_t i = 0; i < pages; ++i)
+        process_dirty_page(a, area, i);
+    }
+  }
+  else
+  {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    for (std::size_t a = 0; a < t.areas.size(); ++a)
+    {
+      const Area& area = t.areas[a];
+      const std::size_t pages = area.size / PAGE;
+      const std::size_t first_bitmap_page = area.physical_address / PAGE;
+      ForEachMarkedPage(bitmap, first_bitmap_page, pages, /*clear_marked=*/true,
+                        [&](std::size_t i) { process_dirty_page(a, area, i); });
+    }
+    std::atomic_thread_fence(std::memory_order_release);
   }
   if (profile)
   {
@@ -618,19 +693,21 @@ bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>
   // A page without a pre-image has not changed since the newest snapshot, so the mirror holds its
   // bytes at `id`. That includes pages written since then, which are still only in the bitmap.
   auto& bitmap = JITDirtyBitmap::Get();
+  std::atomic_thread_fence(std::memory_order_acquire);
   for (std::size_t a = 0; a < t.areas.size(); ++a)
   {
     const Area& area = t.areas[a];
     const std::size_t pages = area.size / PAGE;
     const std::size_t first_bitmap_page = area.physical_address / PAGE;
-    for (std::size_t i = 0; i < pages; ++i)
-    {
-      if (!bitmap.Load(first_bitmap_page + i) ||
-          t.restore_marks[t.area_first_page[a] + i] == restore_mark)
-        continue;
-      ReplacePage(area.alias + i * PAGE, t.mirrors[a].data() + i * PAGE, PhysicalOf(area, i),
-                  changed);
-    }
+    const std::size_t area_base_page = t.area_first_page[a];
+    const u8* const mirror_base = t.mirrors[a].data();
+    ForEachMarkedPage(bitmap, first_bitmap_page, pages, /*clear_marked=*/false,
+                      [&](std::size_t i) {
+                        if (t.restore_marks[area_base_page + i] == restore_mark)
+                          return;
+                        ReplacePage(area.alias + i * PAGE, mirror_base + i * PAGE,
+                                    PhysicalOf(area, i), changed);
+                      });
   }
   // Live RAM now matches the mirror again, so nothing is dirty. The benchmark path clears only
   // MEM1/MEM2 instead of all 512 MB represented by the address-indexed bitmap.
