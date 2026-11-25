@@ -280,13 +280,12 @@ void Gfx::WaitForGPUIdle()
 
 void Gfx::SetFullscreen(bool enable_fullscreen)
 {
+  // Combo Mode change: only record the request. This is called from the host (UI) thread without
+  // pausing the GPU thread, so resizing the swap chain here released the backbuffer while the GPU
+  // thread was presenting and crashed in DXFramebuffer::Unbind. The GPU thread applies the change
+  // in CheckForSwapChainChanges() on its next BindBackbuffer, matching the D3D12 backend.
   if (m_swap_chain)
-  {
     m_swap_chain->SetFullscreen(enable_fullscreen);
-    // Complete the swap-chain resize while emulation is paused. Deferring it until a later
-    // emulated frame can race rollback GPU-state restoration and corrupt presentation state.
-    CheckForSwapChainChanges();
-  }
 }
 
 bool Gfx::IsFullscreen() const
