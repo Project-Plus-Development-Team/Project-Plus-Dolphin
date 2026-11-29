@@ -287,10 +287,12 @@ public:
 
   OPCODE_CALLBACK(void OnXF(u16 address, u8 count, const u8* data))
   {
+    m_cycles += 18 + 6 * count;
     LoadXFRegSkipRender(address, count, data);
   }
   OPCODE_CALLBACK(void OnCP(u8 command, u32 value))
   {
+    m_cycles += 12;
     const u8 sub_command = command & CP_COMMAND_MASK;
     if (sub_command == MATINDEX_A)
     {
@@ -323,14 +325,26 @@ public:
     }
     g_main_cp_state.LoadCPReg(command, value);
   }
-  OPCODE_CALLBACK(void OnBP(u8 command, u32 value)) { LoadBPReg(command, value, 0); }
+  OPCODE_CALLBACK(void OnBP(u8 command, u32 value))
+  {
+    m_cycles += 12;
+    LoadBPReg(command, value, m_cycles);
+  }
   OPCODE_CALLBACK(void OnIndexedLoad(CPArray array, u32 index, u16 address, u8 size))
   {
+    m_cycles += 6;
     LoadIndexedXFSkipRender(array, index, address, size);
   }
-  OPCODE_CALLBACK(void OnPrimitiveCommand(OpcodeDecoder::Primitive, u8, u32, u16, const u8*)) {}
+  OPCODE_CALLBACK(void OnPrimitiveCommand(OpcodeDecoder::Primitive, u8, u32, u16 num_vertices,
+                                          const u8*))
+  {
+    // Match RunCallback cycle accounting so PE SetToken/SetFinish events fire on the exact same
+    // CoreTiming tick during rollback resimulation as during live deterministic preprocessing.
+    m_cycles += num_vertices * 4 * 3 + 6;
+  }
   OPCODE_CALLBACK_NOINLINE(void OnDisplayList(u32 address, u32 size))
   {
+    m_cycles += 6;
     if (m_in_display_list)
       return;
     m_in_display_list = true;
@@ -340,13 +354,18 @@ public:
       Run(start_address, size, *this);
     m_in_display_list = false;
   }
-  OPCODE_CALLBACK(void OnNop(u32)) {}
+  OPCODE_CALLBACK(void OnNop(u32 count)) { m_cycles += 6 * count; }
   OPCODE_CALLBACK(void OnUnknown(u8 opcode, const u8* data))
   {
-    if (static_cast<Opcode>(opcode) != Opcode::GX_CMD_UNKNOWN_METRICS &&
-        static_cast<Opcode>(opcode) != Opcode::GX_CMD_INVL_VC)
+    if (static_cast<Opcode>(opcode) == Opcode::GX_CMD_UNKNOWN_METRICS ||
+        static_cast<Opcode>(opcode) == Opcode::GX_CMD_INVL_VC)
+    {
+      m_cycles += 6;
+    }
+    else
     {
       Core::System::GetInstance().GetCommandProcessor().HandleUnknownOpcode(opcode, data, false);
+      m_cycles += 1;
     }
   }
   OPCODE_CALLBACK(void OnCommand(const u8*, u32)) {}
@@ -364,6 +383,7 @@ public:
 
   std::array<u32, CP_NUM_VAT_REG> m_vertex_sizes{};
   BitSet8 m_vat_dirty{};
+  u32 m_cycles = 0;
   bool m_in_display_list = false;
 };
 }  // namespace

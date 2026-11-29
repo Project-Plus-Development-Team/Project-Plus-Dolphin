@@ -15,7 +15,7 @@ namespace Core
 class System;
 }
 
-// Playback controls floating over the render window while a Netplay Replay plays. A separate
+// Playback controls floating over the render window while a replay plays. A separate
 // window rather than a child widget, so it stays clickable over the native render surface.
 class ReplayControlBar final : public QWidget
 {
@@ -57,4 +57,5 @@ private:
   ReplayBarButton* m_faster;
   QLabel* m_speed_label;
   QLabel* m_time_label;
+  QWidget* m_position_group;
 };

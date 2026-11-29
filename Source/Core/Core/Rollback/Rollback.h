@@ -252,6 +252,7 @@ public:
     std::atomic<VideoCaptureState> state{VideoCaptureState::None};
     Common::UniqueBuffer<u8> buffer;
     std::size_t size = 0;
+    std::size_t authoritative_size = 0;
     RollbackTmemSnapshot tmem;
   };
 
@@ -269,6 +270,10 @@ private:
     std::size_t state_size = 0;
     State::RollbackStateLayout state_layout;
     u64 nand_journal_mark = 0;  // NAND journal position at save time
+    u64 jit_compiled_mark = 0;  // JIT compiled-block journal position at save time
+    std::vector<u32> jit_fifo_write_addresses;
+    std::vector<u32> jit_paired_quantize_addresses;
+    std::vector<u32> jit_no_spec_const_addresses;
     // Dirty-page snapshot id for MEM1/MEM2/GC ARAM, or 0 when main RAM is copied into mem1/mem2
     // and GC ARAM remains in state.
     u64 page_snapshot_id = 0;

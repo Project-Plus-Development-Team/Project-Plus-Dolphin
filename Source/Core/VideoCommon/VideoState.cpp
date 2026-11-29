@@ -60,7 +60,8 @@ void VideoCommon_DoStateRollbackCPU(PointerWrap& p)
   p.DoMarker("PixelEngine rollback CPU");
 }
 
-void VideoCommon_DoStateRollbackGPU(PointerWrap& p, bool external_tmem, bool skip_backend_reload)
+void VideoCommon_DoStateRollbackGPU(PointerWrap& p, bool external_tmem, bool skip_backend_reload,
+                                    std::size_t* authoritative_end, u8* layout_base)
 {
   auto& system = Core::System::GetInstance();
   if (p.IsReadMode() && !skip_backend_reload)
@@ -72,6 +73,8 @@ void VideoCommon_DoStateRollbackGPU(PointerWrap& p, bool external_tmem, bool ski
   p.DoMarker("CP Memory rollback GPU");
   p.Do(xfmem);
   p.DoMarker("XF Memory rollback GPU");
+  if (authoritative_end && layout_base)
+    *authoritative_end = p.GetOffsetFromPreviousPosition(layout_base);
   if (!external_tmem)
   {
     p.DoArray(s_tex_mem);

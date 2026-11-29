@@ -12,6 +12,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/System.h"
 
 namespace PowerPC
@@ -377,7 +378,12 @@ void Cache::DoState(Memory::MemoryManager& memory, PointerWrap& p)
 u32 InstructionCache::ReadInstruction(Memory::MemoryManager& memory,
                                       PowerPC::PowerPCState& ppc_state, u32 addr)
 {
-  if (!HID0(ppc_state).ICE || m_disable_icache)  // instruction cache is disabled
+  // The JIT populates the emulated ICache when a host block is compiled, not when each guest
+  // instruction executes.  Asymmetric rollback therefore gives peers different cache occupancy;
+  // after self-modifying code, a later recompile can observe a different stale instruction image
+  // even though guest RAM and registers match.  Rollback sessions fetch instructions from the
+  // authoritative restored RAM image so host compilation history cannot become guest state.
+  if (!HID0(ppc_state).ICE || m_disable_icache || Rollback::IsGekkoSessionActive())
     return memory.Read_U32(addr);
 
   u32 value;

@@ -2263,7 +2263,10 @@ void TextureCacheBase::CopyRenderTargetToTexture(
 
   auto& system = Core::System::GetInstance();
   auto& memory = system.GetMemory();
-  u8* dst = memory.GetPointerForRange(dstAddr, covered_range);
+  const bool allow_guest_ram_write = !Rollback::IsGekkoSessionActive();
+  u8* dst = allow_guest_ram_write ?
+                memory.GetPointerForRange(dstAddr, covered_range) :
+                const_cast<u8*>(memory.GetPointerForRangeReadOnly(dstAddr, covered_range));
   if (dst == nullptr)
   {
     ERROR_LOG_FMT(VIDEO, "Trying to copy from EFB to invalid address {:#010x}", dstAddr);
@@ -2272,9 +2275,12 @@ void TextureCacheBase::CopyRenderTargetToTexture(
 
   // Orca: no GPU copy on a skipped frame. A texture-only copy still writes its placeholder, so
   // RAM matches a rendered frame; a copy to RAM leaves the old pixels.
+  // In Gekko rollback sessions, the async GPU thread must never mutate guest RAM (neither
+  // copy_to_ram nor placeholder uninitialization): live frames run on the GPU thread while
+  // rollback replay skips CopyRenderTargetToTexture entirely.
   if (VideoCommon_IsSkippingRender())
   {
-    if (!copy_to_ram)
+    if (!copy_to_ram && allow_guest_ram_write)
     {
       if (is_xfb_copy)
         UninitializeXFBMemory(dst, dstStride, bytes_per_row, num_blocks_y);
@@ -2452,7 +2458,7 @@ void TextureCacheBase::CopyRenderTargetToTexture(
       }
     }
   }
-  else
+  else if (allow_guest_ram_write)
   {
     if (is_xfb_copy)
     {

@@ -31,6 +31,15 @@ CSIDevice_GCAdapter::CSIDevice_GCAdapter(Core::System& system, SIDevices device,
 
 GCPadStatus CSIDevice_GCAdapter::GetPadStatus()
 {
+  // Rollback samples the physical adapter once in SubmitLocalInput() and publishes that
+  // exact GCPadStatus through GetRollbackPad().  From this point on, the emulated SI
+  // device must behave identically on every peer.  In particular, the adapter path must
+  // not apply replay-boot buttons after the rollback pad has been installed: the standard
+  // controller path applies them before that overwrite.  Delegating here preserves the
+  // adapter as the local input backend while keeping guest-visible SI polling identical.
+  if (Rollback::IsGekkoSessionActive())
+    return CSIDevice_GCController::GetPadStatus();
+
   GCPadStatus pad_status = {};
 
   // For netplay, the local controllers are polled in GetNetPads(), and
@@ -80,7 +89,9 @@ DataResponse CSIDevice_GCAdapter::GetData(u32& hi, u32& low)
 {
   CSIDevice_GCController::GetData(hi, low);
 
-  if (m_simulate_konga)
+  // Simulate Konga is a local adapter preference.  Applying it after rollback input has
+  // been selected would make the guest-visible packet depend on which peer owns the pad.
+  if (!Rollback::IsGekkoSessionActive() && m_simulate_konga)
   {
     hi &= CSIDevice_TaruKonga::HI_BUTTON_MASK;
   }

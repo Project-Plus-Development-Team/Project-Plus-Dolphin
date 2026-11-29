@@ -138,67 +138,9 @@ void PreferPerformanceCoresForCurrentThread()
   power_throttling.StateMask = 0;
   SetThreadInformation(thread, ThreadPowerThrottling, &power_throttling, sizeof(power_throttling));
 
-  static auto pGetSystemCpuSetInformation =
-      reinterpret_cast<decltype(&GetSystemCpuSetInformation)>(
-          GetProcAddress(GetModuleHandleA("kernel32"), "GetSystemCpuSetInformation"));
-  static auto pSetThreadSelectedCpuSets =
-      reinterpret_cast<decltype(&SetThreadSelectedCpuSets)>(
-          GetProcAddress(GetModuleHandleA("kernel32"), "SetThreadSelectedCpuSets"));
-  if (!pGetSystemCpuSetInformation || !pSetThreadSelectedCpuSets)
-    return;
-
-  static const std::vector<ULONG> s_perf_cpu_set_ids = [] {
-    std::vector<ULONG> ids;
-    ULONG length = 0;
-    pGetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
-    if (length == 0)
-      return ids;
-
-    std::vector<u8> buffer(length);
-    if (!pGetSystemCpuSetInformation(
-            reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), length, &length,
-            GetCurrentProcess(), 0))
-    {
-      return ids;
-    }
-
-    BYTE min_eff = 255;
-    BYTE max_eff = 0;
-    for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;)
-    {
-      const auto* info =
-          reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
-      if (info->Size == 0)
-        break;
-      if (info->Type == CpuSetInformation)
-      {
-        min_eff = std::min(min_eff, info->CpuSet.EfficiencyClass);
-        max_eff = std::max(max_eff, info->CpuSet.EfficiencyClass);
-      }
-      offset += info->Size;
-    }
-
-    if (max_eff <= min_eff)
-      return ids;
-
-    for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;)
-    {
-      const auto* info =
-          reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
-      if (info->Size == 0)
-        break;
-      if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass == max_eff)
-        ids.push_back(info->CpuSet.Id);
-      offset += info->Size;
-    }
-    return ids;
-  }();
-
-  if (!s_perf_cpu_set_ids.empty())
-  {
-    pSetThreadSelectedCpuSets(thread, s_perf_cpu_set_ids.data(),
-                              static_cast<ULONG>(s_perf_cpu_set_ids.size()));
-  }
+  // Keep the emulation and video threads latency-sensitive without binding them to one CPU-set
+  // subset. Windows can then schedule either side of the deterministic dual-core handoff on any
+  // available performance-capable processor.
 }
 
 int GetCurrentProcessorIndex()

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -22,6 +23,7 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/GekkoRollback.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -82,6 +84,7 @@ void JitBaseBlockCache::Clear()
   m_jit.js.fifoWriteAddresses.clear();
   m_jit.js.pairedQuantizeAddresses.clear();
   m_jit.js.noSpeculativeConstantsAddresses.clear();
+  m_jit.js.rollbackCompiledBlocks.clear();
   for (auto& e : block_map)
   {
     DestroyBlock(e.second);
@@ -177,6 +180,12 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
 
     for (u32 i = range_start & BLOCK_RANGE_MAP_MASK; i < range_end; i += BLOCK_RANGE_SIZE)
       block_range_map[i].insert(&block);
+  }
+
+  if (Rollback::IsGekkoSessionActive())
+  {
+    m_jit.js.rollbackCompiledBlocks.push_back(
+        {m_jit.js.rollbackCompiledNextSeq++, block.physicalAddress});
   }
 
   if (block_link)
@@ -316,6 +325,44 @@ void JitBaseBlockCache::EraseBlocksForRestoredRange(u32 physical_address, u32 le
   }
   if (has_compiled_code)
     ErasePhysicalRange(physical_address, length);
+}
+
+void JitBaseBlockCache::EraseBlocksForModifiedRange(u32 physical_address, const u8* live,
+                                                    const u8* mirror, u32 length)
+{
+  // Self-modifying guest code (e.g. Gecko 04-code / Syringe patches without icbi) updates RAM
+  // without invalidating retained JIT translations. Without symmetric invalidation at snapshot
+  // save, a peer that later rolls back across the write erases the stale block via
+  // EraseBlocksForRestoredRange and compiles the patched instruction while a peer that did not
+  // roll back continues executing the pre-patch translation.
+  // Fast path: test the valid_block bitset word-by-word so non-code dirty pages skip in ~1 load.
+  const u32 first_line = physical_address / 32;
+  const u32 end_line = (physical_address + length + 31) / 32;
+  u32 line = first_line;
+  while (line < end_line)
+  {
+    const u32 word_index = line / 32;
+    const u32 bit_offset = line % 32;
+    const u32 remaining = end_line - line;
+    const u32 bits_in_word = std::min(remaining, 32u - bit_offset);
+    const u32 mask =
+        bits_in_word == 32u ? 0xFFFFFFFFu : (((1u << bits_in_word) - 1u) << bit_offset);
+    u32 active = valid_block.m_valid_block[word_index] & mask;
+    while (active != 0)
+    {
+      const u32 bit = static_cast<u32>(std::countr_zero(active));
+      active &= active - 1;
+      const u32 hit_line = word_index * 32 + bit;
+      const u32 offset = (hit_line - first_line) * 32;
+      const u32 compare_len = std::min<u32>(32u, length - offset);
+      if (std::memcmp(live + offset, mirror + offset, compare_len) != 0)
+      {
+        valid_block.Clear(hit_line);
+        ErasePhysicalRange(hit_line * 32, 32);
+      }
+    }
+    line += bits_in_word;
+  }
 }
 
 void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 address, u32 length,

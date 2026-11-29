@@ -24,6 +24,7 @@
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/DirtyBitmap.h"
 #include "Core/System.h"
 
 using namespace Gen;
@@ -461,7 +462,11 @@ void Jit64::dcbz(UGeckoInstruction inst)
     FixupBranch slow = J_CC(CC_Z, Jump::Near);
 
     // Fast path: compute full address, then zero out 32 bytes of memory.
-    EmitJITDirtyBitmapUpdate(RSCRATCH, 0, 32);
+    // RSCRATCH is 32-byte aligned above, so a dcbz cache line can never cross a dirty page
+    // boundary when DIRTY_PAGE_SIZE is a multiple of 32. Passing CallerSavedRegistersInUse()
+    // also guarantees allocatable RSCRATCH_EXTRA (RCX) is never clobbered on any path.
+    static_assert(Rollback::DIRTY_PAGE_SIZE >= 32 && (Rollback::DIRTY_PAGE_SIZE % 32) == 0);
+    EmitJITDirtyBitmapUpdate(RSCRATCH, 0, 1, CallerSavedRegistersInUse());
     if (cpu_info.bAVX)
     {
       VXORPS(XMM0, XMM0, R(XMM0));

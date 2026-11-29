@@ -131,6 +131,18 @@ static std::optional<u64> GetCurrentThreadCpuTimeNanoseconds()
 #endif
 }
 
+static std::optional<u64> GetCurrentThreadCycleCount()
+{
+#ifdef _WIN32
+  ULONG64 cycles = 0;
+  if (!QueryThreadCycleTime(GetCurrentThread(), &cycles))
+    return std::nullopt;
+  return cycles;
+#else
+  return std::nullopt;
+#endif
+}
+
 constexpr u32 BRAWL_FRAME_HOOK_ADDR = 0x80017504;
 constexpr u32 BRAWL_EXPECTED_OPCODE = 0x90170100;  // stw r0, 0x100(r23)
 constexpr std::array<u8, 4> RAM_DIAGNOSTIC_MAGIC{'R', 'M', 'D', 'G'};
@@ -704,6 +716,8 @@ struct GekkoManager
   u64 perf_delay_transition_max = 0;
   std::optional<std::chrono::steady_clock::time_point> frame_execution_start;
   std::optional<u64> frame_execution_thread_cpu_start_ns;
+  std::optional<u64> frame_execution_thread_cycle_start;
+  int frame_execution_processor_start = -1;
   bool frame_execution_resim = false;
   int frame_execution_gekko_frame = -1;
   ResimJitCompileStats frame_execution_jit_start{};
@@ -725,6 +739,19 @@ struct GekkoManager
   u64 perf_replay_jit_blocks = 0;
   u64 perf_replay_jit_nanoseconds = 0;
   ResimEventStats perf_replay_events{};
+  u64 perf_visible_exec_count = 0;
+  double perf_visible_exec_ms = 0.0;
+  double perf_visible_exec_max_ms = 0.0;
+  u64 perf_visible_thread_cpu_count = 0;
+  double perf_visible_thread_cpu_ms = 0.0;
+  double perf_visible_thread_cpu_max_ms = 0.0;
+  u64 perf_visible_thread_cycle_count = 0;
+  u64 perf_visible_thread_cycles = 0;
+  u64 perf_visible_thread_cycles_max = 0;
+  u64 perf_visible_processor_migrations = 0;
+  u64 perf_visible_jit_blocks = 0;
+  u64 perf_visible_jit_nanoseconds = 0;
+  ResimEventStats perf_visible_events{};
   u64 perf_replay_save_count = 0;
   double perf_replay_save_ms = 0.0;
   double perf_replay_save_max_ms = 0.0;
@@ -1056,6 +1083,22 @@ void CompareRamDigest(int remote_player, const ENetAddress* sender, const RamDig
       local.core_timing_sections, remote.core_timing_sections, ROLLBACK_CORE_TIMING_SECTION_NAMES);
   const std::string hw_differences =
       describe_hash_differences(local.hw_sections, remote.hw_sections, ROLLBACK_HW_SECTION_NAMES);
+  // PowerPC ICache is only populated on JIT block compilation (via MMU::TryReadInstruction) or
+  // interpretation, not when executing already-compiled host JIT blocks. After asymmetric
+  // rollbacks, peers compile different subsets of blocks and diverge in ICache contents while
+  // executing identically. Exclude ICache from live desync checks while keeping it in diagnostics.
+  constexpr std::size_t PPC_ICACHE_SECTION = 10;
+  bool deterministic_ppc_matches = true;
+  for (std::size_t i = 0; i < local.ppc_sections.size(); ++i)
+  {
+    if (i == PPC_ICACHE_SECTION)
+      continue;
+    if (local.ppc_sections[i] != remote.ppc_sections[i])
+    {
+      deterministic_ppc_matches = false;
+      break;
+    }
+  }
   bool deterministic_state_matches =
       local.inputs == remote.inputs && local.core_ticks == remote.core_ticks &&
       local.timebase == remote.timebase &&
@@ -1063,18 +1106,20 @@ void CompareRamDigest(int remote_player, const ENetAddress* sender, const RamDig
       local.fake_tb_start_ticks == remote.fake_tb_start_ticks &&
       local.decrementer == remote.decrementer && local.pc == remote.pc && local.npc == remote.npc &&
       local.exceptions == remote.exceptions && local.downcount == remote.downcount &&
-      local.ppc_sections == remote.ppc_sections &&
+      deterministic_ppc_matches &&
       local.core_timing_sections == remote.core_timing_sections;
   // Hardware contains deliberately peer-local or asynchronously serviced state. SI reflects each
   // peer's configured local controller and DVD can be at a different host prefetch position while
   // the guest-visible CPU/RAM state is identical. Preserve the subsection hashes in the report,
   // but do not turn those host-side timing differences into a live desync false positive. Any
   // guest-visible divergence they cause is caught by RAM, CPU/CoreTiming, or video checkpoints.
-  const bool split_video_matches =
-      local.video_valid == remote.video_valid &&
-      (!local.video_valid || local.video_sections[0] == remote.video_sections[0]);
+  // Live frames capture split GPU state asynchronously on the GPU thread (so a checkpoint may
+  // still be Pending when recorded), whereas rollback-batch frames capture synchronously. Only
+  // compare authoritative split GPU registers when both peers have a ready capture.
+  const bool split_video_matches = !local.video_valid || !remote.video_valid ||
+                                   local.video_sections[0] == remote.video_sections[0];
   constexpr std::size_t POWERPC_SECTION = 4;
-  if (local.state_sections[POWERPC_SECTION] != remote.state_sections[POWERPC_SECTION] &&
+  if (!deterministic_ppc_matches &&
       local.inputs == remote.inputs && local.core_ticks == remote.core_ticks &&
       local.fake_tb_start_value == remote.fake_tb_start_value &&
       local.fake_tb_start_ticks == remote.fake_tb_start_ticks &&
@@ -2752,6 +2797,8 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
   g_manager.perf_delay_transition_max = 0;
   g_manager.frame_execution_start.reset();
   g_manager.frame_execution_thread_cpu_start_ns.reset();
+  g_manager.frame_execution_thread_cycle_start.reset();
+  g_manager.frame_execution_processor_start = -1;
   g_manager.frame_execution_resim = false;
   g_manager.frame_execution_gekko_frame = -1;
   if (IsDetailedResimProfilingEnabled())
@@ -2776,6 +2823,19 @@ static bool StartGekkoSessionImpl(const std::string& game_name, u32 session_id, 
   g_manager.perf_replay_jit_blocks = 0;
   g_manager.perf_replay_jit_nanoseconds = 0;
   g_manager.perf_replay_events = {};
+  g_manager.perf_visible_exec_count = 0;
+  g_manager.perf_visible_exec_ms = 0.0;
+  g_manager.perf_visible_exec_max_ms = 0.0;
+  g_manager.perf_visible_thread_cpu_count = 0;
+  g_manager.perf_visible_thread_cpu_ms = 0.0;
+  g_manager.perf_visible_thread_cpu_max_ms = 0.0;
+  g_manager.perf_visible_thread_cycle_count = 0;
+  g_manager.perf_visible_thread_cycles = 0;
+  g_manager.perf_visible_thread_cycles_max = 0;
+  g_manager.perf_visible_processor_migrations = 0;
+  g_manager.perf_visible_jit_blocks = 0;
+  g_manager.perf_visible_jit_nanoseconds = 0;
+  g_manager.perf_visible_events = {};
   g_manager.perf_replay_save_count = 0;
   g_manager.perf_replay_save_ms = 0.0;
   g_manager.perf_replay_save_max_ms = 0.0;
@@ -3681,6 +3741,9 @@ static void RecordPumpTime(std::chrono::steady_clock::time_point start)
 
 static void MaybeLogPerformance(Core::System& system)
 {
+  if (!IsRollbackPerformanceDiagnosticsEnabled())
+    return;
+
   constexpr u64 REPORT_FRAMES = 300;
   if (g_manager.perf_real_frames < REPORT_FRAMES)
     return;
@@ -3882,6 +3945,51 @@ static void MaybeLogPerformance(Core::System& system)
                    event_ms(ResimEventCategory::FrameSetup), event_ms(ResimEventCategory::DspAudio),
                    event_ms(ResimEventCategory::IosIpc), event_ms(ResimEventCategory::Devices),
                    event_ms(ResimEventCategory::Other), unaccounted_ms);
+
+    const auto visible_event_ms = [&](ResimEventCategory category) {
+      return average(
+          static_cast<double>(
+              g_manager.perf_visible_events.nanoseconds[static_cast<std::size_t>(category)]) /
+              1'000'000.0,
+          g_manager.perf_visible_exec_count);
+    };
+    const u64 visible_categorized_event_ns =
+        std::accumulate(g_manager.perf_visible_events.nanoseconds.begin(),
+                        g_manager.perf_visible_events.nanoseconds.end(), u64{0});
+    const double visible_unaccounted_ms =
+        average(std::max(0.0, g_manager.perf_visible_exec_ms -
+                                  static_cast<double>(visible_categorized_event_ns) / 1'000'000.0),
+                g_manager.perf_visible_exec_count);
+    NOTICE_LOG_FMT(
+        CORE,
+        "GekkoNet visible-frame execution: wall {:.3f}/{:.3f} ms avg/max ({}); thread CPU "
+        "(coarse) {:.3f}/{:.3f} ms ({}); thread cycles {:.3f}/{:.3f} M avg/max ({}); "
+        "processor migrations {}; JIT {:.3f} ms/frame, {:.2f} blocks/frame",
+        average(g_manager.perf_visible_exec_ms, g_manager.perf_visible_exec_count),
+        g_manager.perf_visible_exec_max_ms, g_manager.perf_visible_exec_count,
+        average(g_manager.perf_visible_thread_cpu_ms, g_manager.perf_visible_thread_cpu_count),
+        g_manager.perf_visible_thread_cpu_max_ms, g_manager.perf_visible_thread_cpu_count,
+        average(static_cast<double>(g_manager.perf_visible_thread_cycles) / 1'000'000.0,
+                g_manager.perf_visible_thread_cycle_count),
+        static_cast<double>(g_manager.perf_visible_thread_cycles_max) / 1'000'000.0,
+        g_manager.perf_visible_thread_cycle_count, g_manager.perf_visible_processor_migrations,
+        average(static_cast<double>(g_manager.perf_visible_jit_nanoseconds) / 1'000'000.0,
+                g_manager.perf_visible_exec_count),
+        average(static_cast<double>(g_manager.perf_visible_jit_blocks),
+                g_manager.perf_visible_exec_count));
+    NOTICE_LOG_FMT(
+        CORE,
+        "GekkoNet visible-frame subsystem times: cpu_jit {:.3f}, fifo {:.3f}, vi {:.3f}, "
+        "scheduler {:.3f}, boundary_setup {:.3f}, dsp_audio {:.3f}, ios_ipc {:.3f}, devices "
+        "{:.3f}, events_other {:.3f}, unaccounted {:.3f} ms/frame",
+        visible_event_ms(ResimEventCategory::GuestCpu), visible_event_ms(ResimEventCategory::Fifo),
+        visible_event_ms(ResimEventCategory::VideoInterface),
+        visible_event_ms(ResimEventCategory::CoreTiming),
+        visible_event_ms(ResimEventCategory::FrameSetup),
+        visible_event_ms(ResimEventCategory::DspAudio),
+        visible_event_ms(ResimEventCategory::IosIpc),
+        visible_event_ms(ResimEventCategory::Devices), visible_event_ms(ResimEventCategory::Other),
+        visible_unaccounted_ms);
 
     const auto region_calls = [&](bool write, ResimJitMemoryRegion region) {
       const auto& calls = write ? jit_memory.write_region_calls : jit_memory.read_region_calls;
@@ -4103,6 +4211,19 @@ static void MaybeLogPerformance(Core::System& system)
   g_manager.perf_replay_jit_blocks = 0;
   g_manager.perf_replay_jit_nanoseconds = 0;
   g_manager.perf_replay_events = {};
+  g_manager.perf_visible_exec_count = 0;
+  g_manager.perf_visible_exec_ms = 0.0;
+  g_manager.perf_visible_exec_max_ms = 0.0;
+  g_manager.perf_visible_thread_cpu_count = 0;
+  g_manager.perf_visible_thread_cpu_ms = 0.0;
+  g_manager.perf_visible_thread_cpu_max_ms = 0.0;
+  g_manager.perf_visible_thread_cycle_count = 0;
+  g_manager.perf_visible_thread_cycles = 0;
+  g_manager.perf_visible_thread_cycles_max = 0;
+  g_manager.perf_visible_processor_migrations = 0;
+  g_manager.perf_visible_jit_blocks = 0;
+  g_manager.perf_visible_jit_nanoseconds = 0;
+  g_manager.perf_visible_events = {};
   g_manager.perf_replay_save_count = 0;
   g_manager.perf_replay_save_ms = 0.0;
   g_manager.perf_replay_save_max_ms = 0.0;
@@ -4390,8 +4511,9 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
       g_manager.frame_execution_gekko_frame = event.frame;
       if (IsDetailedResimProfilingEnabled())
         g_manager.frame_execution_event_start = GetResimEventStats();
-      const auto frame_setup_start =
-          resimulating ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      const bool detailed_profiling = IsDetailedResimProfilingEnabled();
+      const auto frame_setup_start = detailed_profiling ? std::chrono::steady_clock::now() :
+                                                          std::chrono::steady_clock::time_point{};
       // Publish the inputs selected by GekkoNet before returning to guest execution. Waiting for
       // the next scheduled SI poll adds an implicit input stage for VI-based boundaries.
       system.GetSerialInterface().RelatchInputs();
@@ -4445,7 +4567,7 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
         DEBUG_LOG_FMT(CORE, "GekkoNet: Replaying frame {} (rollback={}, runahead={})", event.frame,
                       event.rolling_back, event.running_ahead);
       }
-      if (resimulating && IsDetailedResimProfilingEnabled())
+      if (detailed_profiling)
       {
         RecordResimEvent(ResimEventCategory::FrameSetup,
                          static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -4456,9 +4578,16 @@ static PrepareFrameResult PrepareQueuedFrame(Core::System& system,
       // measures the guest frame itself instead of charging the first replay frame for SyncGPU.
       g_manager.frame_execution_start = std::chrono::steady_clock::now();
       g_manager.frame_execution_thread_cpu_start_ns = GetCurrentThreadCpuTimeNanoseconds();
-      if (IsDetailedResimProfilingEnabled())
+      if (detailed_profiling)
       {
+        g_manager.frame_execution_thread_cycle_start = GetCurrentThreadCycleCount();
+        g_manager.frame_execution_processor_start = Common::GetCurrentProcessorIndex();
         g_manager.frame_execution_jit_start = GetResimJitCompileStats();
+      }
+      else
+      {
+        g_manager.frame_execution_thread_cycle_start.reset();
+        g_manager.frame_execution_processor_start = -1;
       }
       return PrepareFrameResult::FrameReady;
     }
@@ -4525,10 +4654,26 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
   {
     const std::optional<u64> thread_cpu_end_ns = GetCurrentThreadCpuTimeNanoseconds();
     const double elapsed = ElapsedMs(*g_manager.frame_execution_start);
+    const bool detailed_profiling = IsDetailedResimProfilingEnabled();
+    u64 jit_blocks = 0;
+    u64 jit_nanoseconds = 0;
+    ResimEventStats frame_events{};
+    if (detailed_profiling)
+    {
+      const ResimJitCompileStats jit_now = GetResimJitCompileStats();
+      jit_blocks = jit_now.blocks - g_manager.frame_execution_jit_start.blocks;
+      jit_nanoseconds = jit_now.nanoseconds - g_manager.frame_execution_jit_start.nanoseconds;
+      const ResimEventStats event_now = GetResimEventStats();
+      for (std::size_t i = 0; i < frame_events.nanoseconds.size(); ++i)
+      {
+        frame_events.nanoseconds[i] =
+            event_now.nanoseconds[i] - g_manager.frame_execution_event_start.nanoseconds[i];
+        frame_events.callbacks[i] =
+            event_now.callbacks[i] - g_manager.frame_execution_event_start.callbacks[i];
+      }
+    }
     if (g_manager.frame_execution_resim)
     {
-      u64 jit_blocks = 0;
-      u64 jit_nanoseconds = 0;
       ++g_manager.perf_replay_exec_count;
       g_manager.perf_replay_exec_ms += elapsed;
       g_manager.perf_replay_exec_max_ms = std::max(g_manager.perf_replay_exec_max_ms, elapsed);
@@ -4548,20 +4693,14 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
         g_manager.perf_replay_descheduled_max_ms =
             std::max(g_manager.perf_replay_descheduled_max_ms, descheduled_ms);
       }
-      if (IsDetailedResimProfilingEnabled())
+      if (detailed_profiling)
       {
-        const ResimJitCompileStats jit_now = GetResimJitCompileStats();
-        jit_blocks = jit_now.blocks - g_manager.frame_execution_jit_start.blocks;
-        jit_nanoseconds = jit_now.nanoseconds - g_manager.frame_execution_jit_start.nanoseconds;
-        const ResimEventStats event_now = GetResimEventStats();
         g_manager.perf_replay_jit_blocks += jit_blocks;
         g_manager.perf_replay_jit_nanoseconds += jit_nanoseconds;
         for (std::size_t i = 0; i < g_manager.perf_replay_events.nanoseconds.size(); ++i)
         {
-          g_manager.perf_replay_events.nanoseconds[i] +=
-              event_now.nanoseconds[i] - g_manager.frame_execution_event_start.nanoseconds[i];
-          g_manager.perf_replay_events.callbacks[i] +=
-              event_now.callbacks[i] - g_manager.frame_execution_event_start.callbacks[i];
+          g_manager.perf_replay_events.nanoseconds[i] += frame_events.nanoseconds[i];
+          g_manager.perf_replay_events.callbacks[i] += frame_events.callbacks[i];
         }
       }
       if (g_manager.rollback_burst_start)
@@ -4578,10 +4717,90 @@ static void ProcessFrameBoundary(const Core::CPUThreadGuard& guard, FrameBoundar
     }
     else
     {
+      if (detailed_profiling)
+      {
+        ++g_manager.perf_visible_exec_count;
+        g_manager.perf_visible_exec_ms += elapsed;
+        g_manager.perf_visible_exec_max_ms =
+            std::max(g_manager.perf_visible_exec_max_ms, elapsed);
+        if (thread_cpu_end_ns && g_manager.frame_execution_thread_cpu_start_ns &&
+            *thread_cpu_end_ns >= *g_manager.frame_execution_thread_cpu_start_ns)
+        {
+          const double thread_cpu_ms =
+              static_cast<double>(*thread_cpu_end_ns -
+                                  *g_manager.frame_execution_thread_cpu_start_ns) /
+              1'000'000.0;
+          ++g_manager.perf_visible_thread_cpu_count;
+          g_manager.perf_visible_thread_cpu_ms += thread_cpu_ms;
+          g_manager.perf_visible_thread_cpu_max_ms =
+              std::max(g_manager.perf_visible_thread_cpu_max_ms, thread_cpu_ms);
+        }
+
+        const std::optional<u64> thread_cycle_end = GetCurrentThreadCycleCount();
+        u64 thread_cycles = 0;
+        if (thread_cycle_end && g_manager.frame_execution_thread_cycle_start &&
+            *thread_cycle_end >= *g_manager.frame_execution_thread_cycle_start)
+        {
+          thread_cycles = *thread_cycle_end - *g_manager.frame_execution_thread_cycle_start;
+          ++g_manager.perf_visible_thread_cycle_count;
+          g_manager.perf_visible_thread_cycles += thread_cycles;
+          g_manager.perf_visible_thread_cycles_max =
+              std::max(g_manager.perf_visible_thread_cycles_max, thread_cycles);
+        }
+
+        const int processor_end = Common::GetCurrentProcessorIndex();
+        if (g_manager.frame_execution_processor_start >= 0 && processor_end >= 0 &&
+            processor_end != g_manager.frame_execution_processor_start)
+        {
+          ++g_manager.perf_visible_processor_migrations;
+        }
+        g_manager.perf_visible_jit_blocks += jit_blocks;
+        g_manager.perf_visible_jit_nanoseconds += jit_nanoseconds;
+        for (std::size_t i = 0; i < g_manager.perf_visible_events.nanoseconds.size(); ++i)
+        {
+          g_manager.perf_visible_events.nanoseconds[i] += frame_events.nanoseconds[i];
+          g_manager.perf_visible_events.callbacks[i] += frame_events.callbacks[i];
+        }
+
+        if (elapsed >= 20.0)
+        {
+          const auto frame_event_ms = [&](ResimEventCategory category) {
+            return static_cast<double>(
+                       frame_events.nanoseconds[static_cast<std::size_t>(category)]) /
+                   1'000'000.0;
+          };
+          const u64 categorized_ns =
+              std::accumulate(frame_events.nanoseconds.begin(), frame_events.nanoseconds.end(),
+                              u64{0});
+          const double unaccounted_ms =
+              std::max(0.0, elapsed - static_cast<double>(categorized_ns) / 1'000'000.0);
+          NOTICE_LOG_FMT(
+              CORE,
+              "GekkoNet visible-frame spike: frame {} wall {:.3f} ms, thread cycles {:.3f} M, "
+              "cpu {}->{}, JIT {} blocks/{:.3f} ms, cpu_jit {:.3f}, fifo {:.3f}, vi {:.3f}, "
+              "scheduler {:.3f}, audio {:.3f}, ios {:.3f}, devices {:.3f}, setup {:.3f}, other "
+              "{:.3f}, unaccounted {:.3f} ms",
+              g_manager.frame_execution_gekko_frame, elapsed,
+              static_cast<double>(thread_cycles) / 1'000'000.0,
+              g_manager.frame_execution_processor_start, processor_end, jit_blocks,
+              static_cast<double>(jit_nanoseconds) / 1'000'000.0,
+              frame_event_ms(ResimEventCategory::GuestCpu),
+              frame_event_ms(ResimEventCategory::Fifo),
+              frame_event_ms(ResimEventCategory::VideoInterface),
+              frame_event_ms(ResimEventCategory::CoreTiming),
+              frame_event_ms(ResimEventCategory::DspAudio),
+              frame_event_ms(ResimEventCategory::IosIpc),
+              frame_event_ms(ResimEventCategory::Devices),
+              frame_event_ms(ResimEventCategory::FrameSetup),
+              frame_event_ms(ResimEventCategory::Other), unaccounted_ms);
+        }
+      }
       g_manager.visible_frame_pacing_pending = true;
     }
     g_manager.frame_execution_start.reset();
     g_manager.frame_execution_thread_cpu_start_ns.reset();
+    g_manager.frame_execution_thread_cycle_start.reset();
+    g_manager.frame_execution_processor_start = -1;
   }
 
   MaybeLogPerformance(system);
@@ -4954,6 +5173,8 @@ static bool SubmitNetplayReplayInputs()
 void OnFrameBoundary(const Core::CPUThreadGuard& guard)
 {
   ProcessFrameBoundary(guard, FrameBoundary::BrawlHook);
+  if (IsDetailedResimProfilingEnabled())
+    guard.GetSystem().GetCoreTiming().ResetRollbackDetailedGuestTiming();
   RecordGekkoInputGuestResume();
 }
 
@@ -5014,6 +5235,13 @@ bool IsDeterminismDiagnosticsEnabled()
   return g_manager.compare_confirmed_ram;
 }
 
+bool IsRollbackPerformanceDiagnosticsEnabled()
+{
+  // The aggregate cadence/timing counters are intentionally available for every rollback match.
+  // Expensive RAM/video hashes and per-subsystem probes remain independently switch-gated.
+  return g_manager.active.load(std::memory_order_acquire);
+}
+
 void RecordHostMemoryWrite(Core::System& system, std::string_view source, u32 address,
                            std::size_t size, u64 source_offset)
 {
@@ -5052,6 +5280,8 @@ void RunPendingVIBoundary(Core::System& system)
 
   const Core::CPUThreadGuard guard(system);
   ProcessFrameBoundary(guard, g_manager.frame_boundary);
+  if (IsDetailedResimProfilingEnabled())
+    system.GetCoreTiming().ResetRollbackDetailedGuestTiming();
   RecordGekkoInputGuestResume();
   static u32 s_early_returns = 0;
   if (g_manager.stress_test && s_early_returns++ < 16)

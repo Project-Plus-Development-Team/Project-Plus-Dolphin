@@ -385,13 +385,13 @@ void CoreTimingManager::MoveEvents()
 
 void CoreTimingManager::Advance()
 {
-  const bool profile_resim =
-      Rollback::IsResimulating() && Rollback::IsDetailedResimProfilingEnabled();
-  const auto profile_start = profile_resim ? std::chrono::steady_clock::now() :
-                                             std::chrono::steady_clock::time_point{};
+  const bool profile_detailed = Rollback::IsDetailedResimProfilingEnabled();
+  const bool profile_resim = Rollback::IsResimulating() && profile_detailed;
+  const auto profile_start = profile_detailed ? std::chrono::steady_clock::now() :
+                                                std::chrono::steady_clock::time_point{};
   u64 profile_guest_nanoseconds = 0;
   u32 profile_guest_pc = 0;
-  if (profile_resim && s_resim_guest_start)
+  if (profile_detailed && s_resim_guest_start)
   {
     profile_guest_nanoseconds = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(profile_start -
@@ -402,7 +402,7 @@ void CoreTimingManager::Advance()
         Rollback::ResimEventCategory::GuestCpu, profile_guest_nanoseconds);
   }
   const Rollback::ResimEventStats profile_events_start =
-      profile_resim ? Rollback::GetResimEventStats() : Rollback::ResimEventStats{};
+      profile_detailed ? Rollback::GetResimEventStats() : Rollback::ResimEventStats{};
 
   CPUThreadConfigCallback::CheckForConfigChanges();
 
@@ -412,7 +412,7 @@ void CoreTimingManager::Advance()
   auto& ppc_state = power_pc.GetPPCState();
 
   int cyclesExecuted = m_globals.slice_length - DowncountToCycles(ppc_state.downcount);
-  if (profile_guest_nanoseconds != 0)
+  if (profile_resim && profile_guest_nanoseconds != 0)
   {
     Rollback::RecordResimGuestSlice(profile_guest_pc, profile_guest_nanoseconds,
                                     static_cast<u64>(std::max(cyclesExecuted, 0)));
@@ -431,7 +431,7 @@ void CoreTimingManager::Advance()
     m_event_queue.pop_back();
     // FIFO work is measured inside RunGpuOnCpu so synchronous register-access runs are included
     // and the scheduled SyncGPU callback does not count the same work twice.
-    if (profile_resim && *evt.type->name != "SyncGPUCallback")
+    if (profile_detailed && *evt.type->name != "SyncGPUCallback")
     {
       const auto start = std::chrono::steady_clock::now();
       evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
@@ -469,7 +469,7 @@ void CoreTimingManager::Advance()
   //        Pokemon Box refuses to boot if the first exception from the audio DMA is received late
   power_pc.CheckExternalExceptions();
 
-  if (profile_resim)
+  if (profile_detailed)
   {
     const auto elapsed = std::chrono::steady_clock::now() - profile_start;
     const Rollback::ResimEventStats events_now = Rollback::GetResimEventStats();
@@ -487,10 +487,23 @@ void CoreTimingManager::Advance()
                                    0);
   }
 
-  if (profile_resim)
+  if (profile_detailed)
     s_resim_guest_start = ResimGuestSliceStart{std::chrono::steady_clock::now(), ppc_state.pc};
   else
     s_resim_guest_start.reset();
+}
+
+void CoreTimingManager::ResetRollbackDetailedGuestTiming()
+{
+  if (Rollback::IsDetailedResimProfilingEnabled())
+  {
+    s_resim_guest_start =
+        ResimGuestSliceStart{std::chrono::steady_clock::now(), m_system.GetPPCState().pc};
+  }
+  else
+  {
+    s_resim_guest_start.reset();
+  }
 }
 
 TimePoint CoreTimingManager::CalculateTargetHostTimeInternal(s64 target_cycle)

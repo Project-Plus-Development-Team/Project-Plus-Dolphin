@@ -27,7 +27,6 @@
 #include "Core/HotkeyManager.h"
 #include "Core/IOS/IOS.h"
 #include "Core/NetPlayProto.h"
-#include "Core/Rollback/GekkoRollback.h"
 #include "Core/Rollback/ReplayControls.h"
 #include "Core/State.h"
 #include "Core/System.h"
@@ -281,7 +280,7 @@ void HotkeyScheduler::Run()
       HandleFrameStepHotkeys();
 
       // Replays
-      if (Rollback::IsNetplayReplayPlaying())
+      if (ReplayControls::IsReplayPlaying())
       {
         if (IsHotkey(HK_REPLAY_PLAY_PAUSE))
           emit TogglePauseHotkey();
