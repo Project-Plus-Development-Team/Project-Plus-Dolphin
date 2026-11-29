@@ -74,14 +74,12 @@ jobs:
         mkdir -p build/package/Dolphin/User
         cp -a Data/user/. build/package/Dolphin/User/
         (cd build/package && cmake -E tar cf "../uploads/$archive" --format=zip Dolphin)
-        (cd build/uploads && cmake -E sha256sum "$archive" > "$archive.sha256")
     - name: Upload Dolphin ZIP
       uses: actions/upload-artifact@v4
       with:
         name: Brawlback-Dolphin-Windows-x86_64
         path: |
           build/uploads/Brawlback-Dolphin-Windows-x86_64.zip
-          build/uploads/Brawlback-Dolphin-Windows-x86_64.zip.sha256
         compression-level: 0
         if-no-files-found: error
 
@@ -211,7 +209,6 @@ jobs:
           mkdir -p build/package/Dolphin/User
           cp -a Data/user/. build/package/Dolphin/User/
           (cd build/package && cmake -E tar cf "../uploads/$archive" --format=zip Dolphin)
-          (cd build/uploads && cmake -E sha256sum "$archive" > "$archive.sha256")
 
       - name: Upload Dolphin ZIP
         uses: actions/upload-artifact@v4
@@ -219,7 +216,6 @@ jobs:
           name: Brawlback-Dolphin-macOS-x86_64
           path: |
             build/uploads/Brawlback-Dolphin-macOS-x86_64.zip
-            build/uploads/Brawlback-Dolphin-macOS-x86_64.zip.sha256
           compression-level: 0
           if-no-files-found: error
 
@@ -355,7 +351,6 @@ jobs:
         cp -a Data/user/. build/package/Dolphin/User/
         chmod 755 build/package/Dolphin/Dolphin.AppImage
         (cd build/package && cmake -E tar cf "../uploads/$archive" --format=zip Dolphin)
-        (cd build/uploads && cmake -E sha256sum "$archive" > "$archive.sha256")
 
     - name: Upload Dolphin ZIP
       uses: actions/upload-artifact@v4
@@ -363,49 +358,5 @@ jobs:
         name: Brawlback-Dolphin-Linux-x86_64
         path: |
           build/uploads/Brawlback-Dolphin-Linux-x86_64.zip
-          build/uploads/Brawlback-Dolphin-Linux-x86_64.zip.sha256
         compression-level: 0
         if-no-files-found: error
-
-  publish:
-    name: Publish nightly
-    needs: [build_windows_x86_64, build_macos, build_appimage]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      actions: read
-    concurrency:
-      group: dolphin-release-nightly
-      cancel-in-progress: false
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      BUILD_SHA: ${{ github.sha }}
-    steps:
-    - name: Checkout built commit
-      uses: actions/checkout@v4
-      with:
-        ref: ${{ github.sha }}
-        fetch-depth: 0
-    - name: Download platform ZIPs
-      uses: actions/download-artifact@v4
-      with:
-        pattern: Brawlback-Dolphin-*-x86_64
-        path: release
-        merge-multiple: true
-    - name: Publish nightly release
-      run: |
-        TAG="nightly-$(date -u +%Y-%m-%d)-${BUILD_SHA:0:7}"
-        git log -1 --format=%B "$BUILD_SHA" > release-notes.md
-        flags=(--title "$TAG" --notes-file release-notes.md --prerelease --latest=false)
-
-        if prerelease=$(gh release view "$TAG" --json isPrerelease --jq .isPrerelease); then
-          if [[ "$prerelease" == false ]]; then
-            echo "$TAG has already been promoted to stable."
-            exit 0
-          fi
-          gh release upload "$TAG" release/*.zip release/*.zip.sha256 --clobber
-          gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
-        else
-          gh release create "$TAG" release/*.zip release/*.zip.sha256 --target "$BUILD_SHA" "${flags[@]}"
-        fi

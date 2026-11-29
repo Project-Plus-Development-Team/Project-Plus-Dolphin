@@ -47,6 +47,7 @@
 #include "Core/HW/EXI/EXI.h"
 #include "Core/HW/EXI/EXI_DeviceIPL.h"
 #include "Core/Rollback/GekkoRollback.h"
+#include "Core/Rollback/SessionSettings.h"
 #ifdef HAS_LIBMGBA
 #include "Core/HW/GBACore.h"
 #endif
@@ -2236,21 +2237,10 @@ bool NetPlayClient::StartGame(const std::string& path)
   m_net_settings.local_player_id = m_local_player->pid;
   NetPlay::NetSettings boot_net_settings = m_net_settings;
 
-  // All rollback NetPlay sessions (managed and manual lobbies) use Dolphin's deterministic
-  // dual-core CPU/GPU execution model with full GPU-to-RAM isolation. Nothing the host GPU
-  // computes may reach guest RAM or CPU registers, and Immediate XFB avoids per-frame SyncGPU
-  // stalls on live frames. These overrides live strictly in LayerType::Netplay and never modify
-  // the user's saved Dolphin/GFX configuration.
-  boot_net_settings.cpu_thread = true;
-  boot_net_settings.efb_access_enable = false;
-  boot_net_settings.bbox_enable = false;
-  boot_net_settings.perf_queries_enable = false;
-  boot_net_settings.efb_to_texture_enable = true;
-  boot_net_settings.xfb_to_texture_enable = true;
-  boot_net_settings.disable_copy_to_vram = false;
-  boot_net_settings.defer_efb_copies = true;
-  boot_net_settings.efb_emulate_format_changes = false;
-  boot_net_settings.immediate_xfb_enable = true;
+  // All rollback NetPlay sessions (managed and manual lobbies) run with the same emulation
+  // settings. These overrides live strictly in LayerType::Netplay and never modify the user's
+  // saved Dolphin/GFX configuration.
+  Rollback::ApplySessionEmulationSettings(&boot_net_settings);
 
   if (m_managed_config)
   {

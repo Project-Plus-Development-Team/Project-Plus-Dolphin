@@ -1,5 +1,6 @@
 // Microsoft Visual C++ generated resource script.
 //
 #include "resource.h"
+// Brawlback application icon. Keep both resource names for Qt and Windows shell compatibility.
 IDI_ICON1               ICON                    "..\\..\\..\\Distribution\\Windows\\Dolphin.ico"
 "dolphin"               ICON                    "..\\..\\..\\Distribution\\Windows\\Dolphin.ico"

@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include "Common/Config/Config.h"
+#include "Core/Config/MainSettings.h"
 #include "Core/Rollback/ReplayControls.h"
 
 namespace ReplayControls
@@ -44,5 +46,19 @@ TEST(ReplayControls, UnlimitedSpeedCanOnlySlowDown)
 TEST(ReplayControls, NoDirectionKeepsTheSpeed)
 {
   EXPECT_EQ(NextSpeed(1.0f, 0), std::nullopt);
+}
+
+// The game's own replays are played from the file the launch names; nothing else marks them.
+TEST(ReplayControls, GameReplayFileCountsAsReplayPlaying)
+{
+  Config::Init();
+  EXPECT_FALSE(IsReplayPlaying());
+
+  Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_FILE, "rp_261108_1134_05.bin");
+  EXPECT_TRUE(IsReplayPlaying());
+
+  Config::SetCurrent(Config::MAIN_REPLAY_PLAYBACK_FILE, "");
+  EXPECT_FALSE(IsReplayPlaying());
+  Config::Shutdown();
 }
 }  // namespace ReplayControls

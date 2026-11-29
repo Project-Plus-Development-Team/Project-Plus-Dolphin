@@ -130,8 +130,15 @@ void ProcessorInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                      // NOTE: GPFifo::ResetGatherPipe() only affects
                      // CPU state, so we can call it directly
 
-                     AsyncRequests::GetInstance()->PushEvent(
-                         [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     if (system.GetFifo().IsRollbackBatchExecutionActive())
+                     {
+                       system.GetFifo().ResetVideoBuffer();
+                     }
+                     else
+                     {
+                       AsyncRequests::GetInstance()->PushEvent(
+                           [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     }
                    }
                  }));
 

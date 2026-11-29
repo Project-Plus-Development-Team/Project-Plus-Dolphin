@@ -29,6 +29,7 @@
 #include "Common/x64ABI.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
 #include "Core/HW/GPFifo.h"
@@ -838,8 +839,7 @@ void Jit64::Trace()
 
 void Jit64::Jit(u32 em_address)
 {
-  const bool measure_resim_compile =
-      Rollback::IsResimulating() && Rollback::IsDetailedResimProfilingEnabled();
+  const bool measure_resim_compile = Rollback::IsDetailedResimProfilingEnabled();
   const auto compile_start = measure_resim_compile ? std::chrono::steady_clock::now() :
                                                      std::chrono::steady_clock::time_point{};
   Jit(em_address, true);
@@ -1134,11 +1134,12 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   js.skipInstructions = 0;
   js.carryFlag = CarryFlag::InPPCState;
   js.constantGqrValid = BitSet8();
+  const bool deterministic_rollback_jit = Rollback::IsGekkoSessionActive();
 
   // Assume that GQR values don't change often at runtime. Many paired-heavy games use largely float
   // loads and stores, which are significantly faster when inlined (especially in MMU mode, where
   // this lets them use fastmem).
-  if (!js.pairedQuantizeAddresses.contains(js.blockStart))
+  if (!deterministic_rollback_jit && !js.pairedQuantizeAddresses.contains(js.blockStart))
   {
     // If there are GQRs used but not set, we'll treat those as constant and optimize them
     BitSet8 gqr_static = ComputeStaticGQRs(code_block);
@@ -1167,7 +1168,7 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
     }
   }
 
-  if (!js.noSpeculativeConstantsAddresses.contains(js.blockStart))
+  if (!deterministic_rollback_jit && !js.noSpeculativeConstantsAddresses.contains(js.blockStart))
   {
     IntializeSpeculativeConstants();
   }
@@ -1195,7 +1196,9 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
     if (i != 0)
     {
-      // Gather pipe writes using a non-immediate address are discovered by profiling.
+      // Gather-pipe store PCs are learned at runtime. Rollback snapshots preserve this set and
+      // invalidate the affected translation whenever restoring a snapshot changes membership, so
+      // retained blocks remain consistent with the restored timeline without checking every store.
       const u32 prev_address = m_code_buffer[i - 1].address;
       bool gatherPipeIntCheck = js.fifoWriteAddresses.contains(prev_address);
 

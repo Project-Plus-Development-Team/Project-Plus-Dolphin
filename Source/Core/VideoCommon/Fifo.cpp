@@ -843,8 +843,7 @@ void FifoManager::ProcessRollbackVideoCaptures(const u8* write_ptr)
 
 int FifoManager::RunGpuOnCpu(int ticks)
 {
-  const bool profile_resim =
-      Rollback::IsResimulating() && Rollback::IsDetailedResimProfilingEnabled();
+  const bool profile_resim = Rollback::IsDetailedResimProfilingEnabled();
   const auto profile_start =
       profile_resim ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto& command_processor = m_system.GetCommandProcessor();
@@ -860,7 +859,10 @@ int FifoManager::RunGpuOnCpu(int ticks)
   {
     if (m_use_deterministic_gpu_thread)
     {
-      const u32 max_batch_bytes = rollback_cpu_execution ? 65536u : 4096u;
+      // Keep the same 4 KB FIFO decode chunk size during rollback batch execution as live
+      // deterministic preprocessing: OpcodeDecoder's per-call cycle counter resets on each batch
+      // and feeds PixelEngine SetToken/SetFinish CoreTiming delays.
+      constexpr u32 max_batch_bytes = 4096u;
       const u32 read_ptr = fifo.CPReadPointer.load(std::memory_order_relaxed);
       const u32 distance = fifo.CPReadWriteDistance.load(std::memory_order_relaxed);
       const u32 cp_end = fifo.CPEnd.load(std::memory_order_relaxed);

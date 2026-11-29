@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <deque>
 #include <iosfwd>
 #include <map>
 #include <string_view>
@@ -131,6 +132,14 @@ protected:
     std::unordered_set<u32> fifoWriteAddresses;
     std::unordered_set<u32> pairedQuantizeAddresses;
     std::unordered_set<u32> noSpeculativeConstantsAddresses;
+
+    struct RollbackCompiledBlock
+    {
+      u64 seq = 0;
+      u32 physical_address = 0;
+    };
+    std::deque<RollbackCompiledBlock> rollbackCompiledBlocks;
+    u64 rollbackCompiledNextSeq = 0;
   };
 
   PPCAnalyst::CodeBlock code_block;

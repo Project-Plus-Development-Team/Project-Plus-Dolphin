@@ -8,6 +8,8 @@
 
 namespace ReplayControls
 {
+bool IsReplayPlaying();
+
 std::span<const float> SpeedSteps();
 
 // 0 means unlimited.

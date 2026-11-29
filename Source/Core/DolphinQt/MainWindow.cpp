@@ -85,6 +85,7 @@
 #include "Core/NetPlayServer.h"
 #include "Core/Rollback/GekkoRollback.h"
 #include "Core/Rollback/ReplayControls.h"
+#include "Core/Rollback/SessionSettings.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "Core/WiiUtils.h"
@@ -1352,6 +1353,7 @@ void MainWindow::FullScreen()
   else
   {
     m_render_widget->showFullScreen();
+    m_replay_control_bar->Attach(m_render_widget);
   }
 }
 
@@ -2390,6 +2392,7 @@ void MainWindow::StartManagedNetPlay()
       Config::SetCurrent(Config::GetInfoForWiimoteSource(port),
                          is_wiimote ? WiimoteSource::Emulated : WiimoteSource::None);
     }
+    Rollback::ApplySessionEmulationSettingsToCurrentRun();
     if (!Rollback::StartNetplayReplaySession(disable_project_plus_music))
     {
       Rollback::StopNetplayReplay();
@@ -2710,9 +2713,11 @@ void MainWindow::StartManagedNetPlay()
                                              compare_ram_it->second.is<bool>() &&
                                              compare_ram_it->second.get<bool>();
   const auto realtime_desync_it = ticket.find("realtime_desync_check");
-  m_managed_session->realtime_desync_check = realtime_desync_it != ticket.end() &&
-                                             realtime_desync_it->second.is<bool>() &&
-                                             realtime_desync_it->second.get<bool>();
+  const bool ticket_realtime_desync_check =
+      realtime_desync_it != ticket.end() && realtime_desync_it->second.is<bool>() &&
+      realtime_desync_it->second.get<bool>();
+  m_managed_session->realtime_desync_check =
+      ticket_realtime_desync_check || Config::Get(Config::NETPLAY_ROLLBACK_REALTIME_DESYNC_CHECK);
   const auto remote_ram_match_it = ticket.find("remote_ram_match");
   m_managed_session->remote_ram_match = remote_ram_match_it != ticket.end() &&
                                         remote_ram_match_it->second.is<bool>() &&

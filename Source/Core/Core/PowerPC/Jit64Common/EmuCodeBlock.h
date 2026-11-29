@@ -96,11 +96,11 @@ public:
 
   // Marks the guest page of reg_addr + offset dirty for rollback (Core/Rollback/DirtyBitmap.h).
   // Every guest RAM store the JIT emits must call this.
-  void EmitJITDirtyBitmapUpdate(Gen::X64Reg reg_addr, s32 offset, u32 size = 1,
-                                BitSet32 registers_to_preserve = {});
+  void EmitJITDirtyBitmapUpdate(Gen::X64Reg reg_addr, s32 offset, u32 size,
+                                BitSet32 registers_to_preserve);
   // Marks the endpoint pages of [reg_addr + span_lo, reg_addr + span_hi] (0 <= span_hi - span_lo < 512).
   void EmitJITDirtyBitmapSpan(Gen::X64Reg reg_addr, s32 span_lo, s32 span_hi,
-                              BitSet32 registers_to_preserve = {});
+                              BitSet32 registers_to_preserve);
   // Constant addresses need no runtime page calculation or register save/restore.
   void EmitJITDirtyBitmapUpdate(u32 address, u32 size, Gen::X64Reg value_reg);
   // these return the address of the MOV, for backpatching

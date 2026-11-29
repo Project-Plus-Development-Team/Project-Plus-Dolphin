@@ -232,19 +232,29 @@ ReplayControlBar::ReplayControlBar(Core::System& system) : m_system(system)
   layout->setContentsMargins(PADDING_X, PADDING_Y, PADDING_X, PADDING_Y + PROGRESS_HEIGHT);
   layout->setSpacing(ITEM_GAP);
   layout->setSizeConstraint(QLayout::SetFixedSize);
-  const auto add_separator = [layout] {
-    layout->addSpacing(GROUP_GAP);
-    layout->addWidget(CreateSeparator());
-    layout->addSpacing(GROUP_GAP);
+  const auto add_separator = [](QHBoxLayout* to) {
+    to->addSpacing(GROUP_GAP);
+    to->addWidget(CreateSeparator());
+    to->addSpacing(GROUP_GAP);
   };
   layout->addWidget(m_play_pause);
   layout->addWidget(m_frame_step);
-  add_separator();
+  add_separator(layout);
   layout->addWidget(m_slower);
   layout->addWidget(m_speed_label);
   layout->addWidget(m_faster);
-  add_separator();
-  layout->addWidget(m_time_label);
+
+  // Only a Netplay Replay has a position to show, so this group hides for the game's own replays.
+  m_position_group = new QWidget;
+  m_position_group->setObjectName(QStringLiteral("position_group"));
+  m_position_group->setStyleSheet(
+      QStringLiteral("#position_group { background: transparent; }"));
+  auto* position_layout = new QHBoxLayout(m_position_group);
+  position_layout->setContentsMargins(0, 0, 0, 0);
+  position_layout->setSpacing(ITEM_GAP);
+  add_separator(position_layout);
+  position_layout->addWidget(m_time_label);
+  layout->addWidget(m_position_group);
 
   const auto step_speed = [this](int direction) {
     ReplayControls::StepSpeed(direction);
@@ -279,7 +289,7 @@ ReplayControlBar::ReplayControlBar(Core::System& system) : m_system(system)
 void ReplayControlBar::Attach(QWidget* render_widget)
 {
   Detach();
-  if (!render_widget || !Rollback::IsNetplayReplayPlaying())
+  if (!render_widget || !ReplayControls::IsReplayPlaying())
     return;
 
   m_render_widget = render_widget;
@@ -339,6 +349,9 @@ void ReplayControlBar::paintEvent(QPaintEvent*)
   painter.setBrush(panel_color);
   painter.drawRect(panel);
 
+  if (m_position_group->isHidden())
+    return;
+
   const QRect track(panel.left() + 1, panel.bottom() - PROGRESS_HEIGHT, panel.width() - 1,
                     PROGRESS_HEIGHT);
   painter.fillRect(track, COLORS.rule);
@@ -373,6 +386,8 @@ void ReplayControlBar::Reveal()
 
 void ReplayControlBar::Refresh()
 {
+  m_position_group->setVisible(Rollback::IsNetplayReplayPlaying());
+
   const Rollback::NetplayReplayPlaybackPosition position =
       Rollback::GetNetplayReplayPlaybackPosition();
   m_progress = position.total_frames == 0 ?
@@ -408,7 +423,7 @@ void ReplayControlBar::UpdateVisibility()
 {
   const bool render_visible = m_render_widget && m_render_widget->isVisible() &&
                               m_render_window && !m_render_window->isMinimized();
-  const bool wanted = render_visible && Rollback::IsNetplayReplayPlaying() &&
+  const bool wanted = render_visible && ReplayControls::IsReplayPlaying() &&
                       (m_revealed || IsPaused() || underMouse());
   if (!wanted)
   {

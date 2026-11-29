@@ -184,6 +184,8 @@ public:
 
   void InvalidateICache(u32 address, u32 length, bool forced);
   void EraseBlocksForRestoredRange(u32 physical_address, u32 length);
+  void EraseBlocksForModifiedRange(u32 physical_address, const u8* live, const u8* mirror,
+                                   u32 length);
   void InvalidateICacheLine(u32 address);
   void ErasePhysicalRange(u32 address, u32 length);
   void EraseSingleBlock(const JitBlock& block);

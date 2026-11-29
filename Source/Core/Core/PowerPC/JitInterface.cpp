@@ -17,6 +17,7 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
@@ -282,6 +283,13 @@ void JitInterface::EraseBlocksForRestoredRange(u32 physical_address, u32 length)
     m_jit->GetBlockCache()->EraseBlocksForRestoredRange(physical_address, length);
 }
 
+void JitInterface::EraseBlocksForModifiedRange(u32 physical_address, const u8* live,
+                                               const u8* mirror, u32 length)
+{
+  if (m_jit)
+    m_jit->GetBlockCache()->EraseBlocksForModifiedRange(physical_address, live, mirror, length);
+}
+
 void JitInterface::InvalidateICacheLine(u32 address)
 {
   if (m_jit)
@@ -317,6 +325,12 @@ void JitInterface::InvalidateICacheLinesFromJIT(JitInterface& jit_interface, u32
 void JitInterface::CompileExceptionCheck(ExceptionType type)
 {
   if (!m_jit)
+    return;
+
+  // Rollback snapshots preserve the learned FIFO-write set and invalidate affected translations
+  // when restoring it. Paired-quantize and speculative-constant learning stays disabled during a
+  // rollback session because those optimizations are deliberately not emitted there.
+  if (Rollback::IsGekkoSessionActive() && type != ExceptionType::FIFOWrite)
     return;
 
   std::unordered_set<u32>* exception_addresses = nullptr;

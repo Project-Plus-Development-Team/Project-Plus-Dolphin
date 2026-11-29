@@ -15,6 +15,7 @@
 
 #include "Common/Config/Config.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Rollback/GekkoRollback.h"
 #include "VideoCommon/OnScreenDisplay.h"
 
 namespace ReplayControls
@@ -27,6 +28,12 @@ constexpr float SPEED_EPSILON = 0.01f;
 std::mutex s_speed_mutex;
 std::optional<float> s_speed_before_replay;
 }  // namespace
+
+bool IsReplayPlaying()
+{
+  return Rollback::IsNetplayReplayPlaying() ||
+         !Config::Get(Config::MAIN_REPLAY_PLAYBACK_FILE).empty();
+}
 
 std::span<const float> SpeedSteps()
 {

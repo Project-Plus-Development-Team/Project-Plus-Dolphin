@@ -133,12 +133,15 @@ void CaptureSplitVideoState(const std::shared_ptr<SnapshotRing::VideoSnapshot>& 
   {
     u8* pointer = snapshot->buffer.data();
     PointerWrap state(&pointer, snapshot->buffer.size(), PointerWrap::Mode::Write);
-    VideoCommon_DoStateRollbackGPU(state, /*external_tmem=*/true);
+    std::size_t authoritative_size = 0;
+    VideoCommon_DoStateRollbackGPU(state, /*external_tmem=*/true, /*skip_backend_reload=*/false,
+                                   &authoritative_size, snapshot->buffer.data());
     const std::size_t size = state.GetOffsetFromPreviousPosition(snapshot->buffer.data());
     if (state.IsWriteMode())
     {
       TexDecoder_SaveRollbackTmem(&snapshot->tmem);
       snapshot->size = size;
+      snapshot->authoritative_size = authoritative_size;
       snapshot->state.store(SnapshotRing::VideoCaptureState::Ready, std::memory_order_release);
       return;
     }
@@ -854,7 +857,10 @@ std::span<const u8> SnapshotRing::LastVideoState() const
   {
     return {};
   }
-  return {slot.video_snapshot->buffer.data(), slot.video_snapshot->size};
+  const std::size_t length = slot.video_snapshot->authoritative_size > 0 ?
+                                 slot.video_snapshot->authoritative_size :
+                                 slot.video_snapshot->size;
+  return {slot.video_snapshot->buffer.data(), length};
 }
 
 const State::RollbackStateLayout& SnapshotRing::LastStateLayout() const
@@ -1053,6 +1059,31 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   }
   slot->frame = frame;
 
+  // Snapshot learned JIT exception sets (FIFO writes, paired quantize, no speculative constants)
+  // and record the compiled-block journal mark so a rollback across first-time JIT profiling or
+  // speculative block compilation restores identical JIT behavior with zero steady-state cost.
+  if (auto* jit = static_cast<JitBase*>(system.GetJitInterface().GetCore()))
+  {
+    slot->jit_fifo_write_addresses.assign(jit->js.fifoWriteAddresses.begin(),
+                                          jit->js.fifoWriteAddresses.end());
+    slot->jit_paired_quantize_addresses.assign(jit->js.pairedQuantizeAddresses.begin(),
+                                               jit->js.pairedQuantizeAddresses.end());
+    slot->jit_no_spec_const_addresses.assign(jit->js.noSpeculativeConstantsAddresses.begin(),
+                                             jit->js.noSpeculativeConstantsAddresses.end());
+    slot->jit_compiled_mark = jit->js.rollbackCompiledNextSeq;
+    u64 oldest_jit = slot->jit_compiled_mark;
+    for (const Slot& other : m_slots)
+    {
+      if (other.frame >= 0)
+        oldest_jit = std::min(oldest_jit, other.jit_compiled_mark);
+    }
+    while (!jit->js.rollbackCompiledBlocks.empty() &&
+           jit->js.rollbackCompiledBlocks.front().seq < oldest_jit)
+    {
+      jit->js.rollbackCompiledBlocks.pop_front();
+    }
+  }
+
   // NAND changes older than the oldest snapshot can never be undone, so trim them.
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system))
   {
@@ -1145,6 +1176,15 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   SnapshotExecutionBarrier execution_barrier(system, /*synchronize_gpu=*/!batch_active);
   m_last_load_timings.execution_barrier_ms = execution_barrier.WaitMilliseconds();
 
+  // JIT compilation reads through the emulated instruction cache. Retained host translations
+  // therefore represent the instruction-cache image that existed when they were compiled, not
+  // necessarily the bytes currently in RAM. Preserve the live image so that, after DoState
+  // restores the snapshot's I-cache, we can erase only translations whose instruction view
+  // changed. RAM dirty ranges alone cannot detect stale self-modifying code held in I-cache.
+  const auto previous_icache_data = system.GetPPCState().iCache.data;
+  const auto previous_icache_addrs = system.GetPPCState().iCache.addrs;
+  const auto previous_icache_valid = system.GetPPCState().iCache.valid;
+
   // Restore RAM before device state: some devices (emulated Bluetooth) re-parse pending IOS
   // requests from RAM while loading, and live RAM may already hold a newer reply. The device-state
   // load writes no RAM in a session, since EFB copies stay on the GPU.
@@ -1215,9 +1255,6 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   }
   ForgetLearnedJitAddresses(system, m_changed_blocks);
   m_last_load_timings.jit_ms = MillisecondsSince(jit_start);
-  const std::size_t jit_blocks_after = jit.GetBlockCount();
-  m_last_load_timings.jit_blocks_invalidated =
-      jit_blocks_before > jit_blocks_after ? jit_blocks_before - jit_blocks_after : 0;
   const auto l1_start = std::chrono::steady_clock::now();
   std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
   m_last_load_timings.l1_ms = MillisecondsSince(l1_start);
@@ -1245,6 +1282,129 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
     ERROR_LOG_FMT(CORE, "Rollback: snapshot for frame {} did not load", frame);
     return false;
   }
+
+  const auto icache_jit_start = std::chrono::steady_clock::now();
+  const auto& restored_icache = system.GetPPCState().iCache;
+  std::size_t changed_icache_lines = 0;
+  const auto invalidate_icache_physical_line = [&](u32 physical) {
+    if (physical & PowerPC::CACHE_VMEM_BIT)
+      jit.InvalidateICache(physical | 0x60000000u, JIT_CACHE_LINE, true);
+    else
+      jit.EraseBlocksForRestoredRange(physical, JIT_CACHE_LINE);
+    ++changed_icache_lines;
+  };
+
+  const auto matches_restored_ram = [&](u32 address,
+                                        const std::array<u32, PowerPC::CACHE_BLOCK_SIZE>& data) {
+    std::array<u32, PowerPC::CACHE_BLOCK_SIZE> ram_data{};
+    memory.CopyFromEmu(ram_data.data(), address, JIT_CACHE_LINE);
+    return ram_data == data;
+  };
+
+  // Compare the instruction image represented by the live cache with the image represented by the
+  // restored cache. A missing line means the next fetch comes from restored RAM; occupancy alone
+  // is not a semantic difference and must not cause recompile feedback.
+  for (std::size_t set = 0; set < PowerPC::CACHE_SETS; ++set)
+  {
+    for (std::size_t way = 0; way < PowerPC::CACHE_WAYS; ++way)
+    {
+      if ((previous_icache_valid[set] & (1u << way)) == 0)
+        continue;
+      const u32 address = previous_icache_addrs[set][way];
+      const std::size_t restored_set = (address >> 5) & 0x7f;
+      bool found_restored_address = false;
+      bool unchanged = false;
+      for (std::size_t restored_way = 0; restored_way < PowerPC::CACHE_WAYS; ++restored_way)
+      {
+        if ((restored_icache.valid[restored_set] & (1u << restored_way)) == 0 ||
+            restored_icache.addrs[restored_set][restored_way] != address)
+          continue;
+        found_restored_address = true;
+        if (restored_icache.data[restored_set][restored_way] == previous_icache_data[set][way])
+        {
+          unchanged = true;
+        }
+        break;
+      }
+      if (!found_restored_address)
+        unchanged = matches_restored_ram(address, previous_icache_data[set][way]);
+      if (!unchanged)
+        invalidate_icache_physical_line(address);
+    }
+  }
+
+  // For lines present only in the restored cache, the previous compilation view came from RAM.
+  // RAM-different translations were already removed above; only a cached image that differs from
+  // restored RAM needs an additional targeted erase.
+  for (std::size_t set = 0; set < PowerPC::CACHE_SETS; ++set)
+  {
+    for (std::size_t way = 0; way < PowerPC::CACHE_WAYS; ++way)
+    {
+      if ((restored_icache.valid[set] & (1u << way)) == 0)
+        continue;
+      const u32 address = restored_icache.addrs[set][way];
+      const std::size_t previous_set = (address >> 5) & 0x7f;
+      bool found_previous_address = false;
+      for (std::size_t previous_way = 0; previous_way < PowerPC::CACHE_WAYS; ++previous_way)
+      {
+        if ((previous_icache_valid[previous_set] & (1u << previous_way)) != 0 &&
+            previous_icache_addrs[previous_set][previous_way] == address)
+        {
+          found_previous_address = true;
+          break;
+        }
+      }
+      if (!found_previous_address && !matches_restored_ram(address, restored_icache.data[set][way]))
+        invalidate_icache_physical_line(address);
+    }
+  }
+  m_last_load_timings.jit_ms += MillisecondsSince(icache_jit_start);
+  if (changed_icache_lines != 0 && frame >= 278 && frame <= 281)
+  {
+    NOTICE_LOG_FMT(CORE, "Rollback JIT: frame {} invalidated {} restored I-cache lines", frame,
+                   changed_icache_lines);
+  }
+
+  // Runtime-learned JIT facts are snapshot state. Restore the tiny learned-address sets exactly
+  // and invalidate translations whose compilation facts changed. Compilations themselves are a
+  // cache, not guest state, and remain valid across rollback. Self-modifying guest code is
+  // synchronized by its deterministic icbi event; never make a whole-cache clear here depend on
+  // which host translations happened to be present on one peer at restore time.
+  if (auto* jit_core = static_cast<JitBase*>(jit.GetCore()))
+  {
+    // The retained translations are valid, so only rewind the diagnostic journal. Future
+    // compilations must continue from the restored snapshot's sequence mark.
+    while (!jit_core->js.rollbackCompiledBlocks.empty() &&
+           jit_core->js.rollbackCompiledBlocks.back().seq >= slot->jit_compiled_mark)
+    {
+      jit_core->js.rollbackCompiledBlocks.pop_back();
+    }
+
+    jit_core->js.rollbackCompiledNextSeq = slot->jit_compiled_mark;
+    const auto restore_learned_set = [&jit](std::unordered_set<u32>& live_set,
+                                            const std::vector<u32>& saved_vec) {
+      std::unordered_set<u32> saved_set(saved_vec.begin(), saved_vec.end());
+      for (u32 addr : live_set)
+      {
+        if (!saved_set.contains(addr))
+          jit.InvalidateICache(addr, 4, true);
+      }
+      for (u32 addr : saved_set)
+      {
+        if (!live_set.contains(addr))
+          jit.InvalidateICache(addr, 4, true);
+      }
+      live_set.swap(saved_set);
+    };
+    restore_learned_set(jit_core->js.fifoWriteAddresses, slot->jit_fifo_write_addresses);
+    restore_learned_set(jit_core->js.pairedQuantizeAddresses,
+                        slot->jit_paired_quantize_addresses);
+    restore_learned_set(jit_core->js.noSpeculativeConstantsAddresses,
+                        slot->jit_no_spec_const_addresses);
+  }
+  const std::size_t jit_blocks_after = jit.GetBlockCount();
+  m_last_load_timings.jit_blocks_invalidated =
+      jit_blocks_before > jit_blocks_after ? jit_blocks_before - jit_blocks_after : 0;
   if (m_audit_untracked_writes || m_audit_video)
   {
     if (m_audit_untracked_writes)
@@ -1389,6 +1549,31 @@ bool SnapshotRing::LoadImage(Core::System& system, MachineImage image, s64 frame
   slot->mem2 = std::move(image.mem2);
   slot->l1_cache = std::move(image.l1_cache);
   slot->frame = frame;
+
+  // Snapshot learned JIT exception sets (FIFO writes, paired quantize, no speculative constants)
+  // and record the compiled-block journal mark so a rollback across first-time JIT profiling or
+  // speculative block compilation restores identical JIT behavior with zero steady-state cost.
+  if (auto* jit = static_cast<JitBase*>(system.GetJitInterface().GetCore()))
+  {
+    slot->jit_fifo_write_addresses.assign(jit->js.fifoWriteAddresses.begin(),
+                                          jit->js.fifoWriteAddresses.end());
+    slot->jit_paired_quantize_addresses.assign(jit->js.pairedQuantizeAddresses.begin(),
+                                               jit->js.pairedQuantizeAddresses.end());
+    slot->jit_no_spec_const_addresses.assign(jit->js.noSpeculativeConstantsAddresses.begin(),
+                                             jit->js.noSpeculativeConstantsAddresses.end());
+    slot->jit_compiled_mark = jit->js.rollbackCompiledNextSeq;
+    u64 oldest_jit = slot->jit_compiled_mark;
+    for (const Slot& other : m_slots)
+    {
+      if (other.frame >= 0)
+        oldest_jit = std::min(oldest_jit, other.jit_compiled_mark);
+    }
+    while (!jit->js.rollbackCompiledBlocks.empty() &&
+           jit->js.rollbackCompiledBlocks.front().seq < oldest_jit)
+    {
+      jit->js.rollbackCompiledBlocks.pop_front();
+    }
+  }
   slot->nand_journal_mark = 0;
   // A joining machine has nothing on screen yet, so show the keyframe's frame.
   return LoadSlot(system, frame, true);

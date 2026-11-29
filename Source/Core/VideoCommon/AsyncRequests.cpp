@@ -36,9 +36,13 @@ void AsyncRequests::QueueEvent(Event&& event, bool blocking)
   m_queue.Push(std::move(event));
 
   auto& system = Core::System::GetInstance();
-  // Do not call RunGpu() while a whole-machine snapshot is being saved or loaded: RunGpu() would
-  // schedule SyncGPUCallback when syncing is suspended, adding an event the snapshot did not have.
-  if (!blocking && !Rollback::InSnapshotDoState())
+  // Do not call RunGpu() while a whole-machine snapshot is being saved or loaded, or in
+  // deterministic GPU thread mode: in deterministic GPU thread mode RunGpu() does not wake the GPU
+  // thread (WakeGpuThread() does below) and only mutates m_syncing_suspended / schedules
+  // SyncGPUCallback in CoreTiming. Calling it from host/rollback AsyncRequests (such as
+  // EndRollbackBatchExecution's BPReload) injects a phantom SyncGPUCallback on only the peer that
+  // rolled back, diverging CoreTiming and guest TB/RAM.
+  if (!blocking && !Rollback::InSnapshotDoState() && !system.GetFifo().UseDeterministicGPUThread())
     system.GetFifo().RunGpu();
   system.GetFifo().WakeGpuThread();
 }

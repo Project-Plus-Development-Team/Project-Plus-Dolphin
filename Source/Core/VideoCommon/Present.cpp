@@ -1058,20 +1058,23 @@ void Presenter::Present(PresentInfo* present_info)
     static u64 s_burst_start_to_present_over_budget = 0;
     static u64 s_clean_intervals = 0;
     static double s_clean_interval_sum = 0.0;
-    const TimePoint actual_present_time = Clock::now();
-    const u64 actual_present_ns = static_cast<u64>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(actual_present_time.time_since_epoch())
-            .count());
-    Rollback::RecordGekkoInputPresentation(actual_present_ns);
-    const Rollback::RollbackBurstMarker burst = Rollback::GetLastRollbackBurst();
-    const Rollback::FramePacingMarker pacing = Rollback::GetLastFramePacingMarker();
-    if (!s_last_present_time)
+    if (Rollback::IsRollbackPerformanceDiagnosticsEnabled())
     {
-      s_last_burst_serial = burst.serial;
-      s_last_pacing_serial = pacing.serial;
-    }
-    if (s_last_present_time)
-    {
+      const TimePoint actual_present_time = Clock::now();
+      const u64 actual_present_ns = static_cast<u64>(std::chrono::duration_cast<
+                                                         std::chrono::nanoseconds>(
+                                                         actual_present_time.time_since_epoch())
+                                                         .count());
+      Rollback::RecordGekkoInputPresentation(actual_present_ns);
+      const Rollback::RollbackBurstMarker burst = Rollback::GetLastRollbackBurst();
+      const Rollback::FramePacingMarker pacing = Rollback::GetLastFramePacingMarker();
+      if (!s_last_present_time)
+      {
+        s_last_burst_serial = burst.serial;
+        s_last_pacing_serial = pacing.serial;
+      }
+      if (s_last_present_time)
+      {
       const double interval_ms =
           std::chrono::duration<double, std::milli>(actual_present_time - *s_last_present_time)
               .count();
@@ -1250,8 +1253,36 @@ void Presenter::Present(PresentInfo* present_info)
         s_clean_intervals = 0;
         s_clean_interval_sum = 0.0;
       }
+      }
+      s_last_present_time = actual_present_time;
     }
-    s_last_present_time = actual_present_time;
+    else
+    {
+      s_last_present_time.reset();
+      s_interval_count = 0;
+      s_interval_sum = 0.0;
+      s_interval_squared_sum = 0.0;
+      s_wait_sum = 0.0;
+      s_backend_sum = 0.0;
+      s_over_20 = 0;
+      s_over_25 = 0;
+      s_over_33 = 0;
+      s_over_50 = 0;
+      s_long_short_pairs = 0;
+      s_previous_interval.reset();
+      s_burst_intervals = 0;
+      s_bursts_observed = 0;
+      s_burst_interval_sum = 0.0;
+      s_burst_duration_sum = 0.0;
+      s_burst_wait_sum = 0.0;
+      s_burst_backend_sum = 0.0;
+      s_burst_end_to_present_sum = 0.0;
+      s_burst_start_to_present_sum = 0.0;
+      s_burst_start_to_present_max = 0.0;
+      s_burst_start_to_present_over_budget = 0;
+      s_clean_intervals = 0;
+      s_clean_interval_sum = 0.0;
+    }
   }
 
   if (m_xfb_entry)

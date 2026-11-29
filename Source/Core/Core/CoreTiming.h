@@ -162,6 +162,9 @@ public:
   // instructions is executed.
   // NOTE: Advance updates the PowerPC downcount and performs a PPC external exception check.
   void Advance();
+  // A managed rollback boundary runs after Advance() returns. Restart detailed guest timing there
+  // so the next frame does not inherit boundary pacing or rollback work from the previous slice.
+  void ResetRollbackDetailedGuestTiming();
   void MoveEvents();
 
   // Pretend that the main CPU has executed enough cycles to reach the next event.

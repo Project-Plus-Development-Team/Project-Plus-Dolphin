@@ -43,6 +43,7 @@ constexpr std::size_t SAVE_HELPER_THREADS = SAVE_WORK_CHUNKS - 1;
 struct DirtyCandidate
 {
   std::size_t global_page;
+  u32 physical_address;
   u8* live;
   u8* mirror;
 };
@@ -164,12 +165,12 @@ void ForEachMarkedPage(JITDirtyBitmap& bitmap, std::size_t first_bitmap_page, st
         static_cast<unsigned int>(~_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero))) & 0xFFFFu;
     if (mask == 0)
       continue;
-    if (clear_marked)
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(base + i), zero);
     while (mask != 0)
     {
       const unsigned int bit = static_cast<unsigned int>(std::countr_zero(mask));
       mask &= mask - 1;
+      if (clear_marked)
+        std::atomic_ref<u8>(base[i + bit]).store(0, std::memory_order_relaxed);
       fn(i + bit);
     }
   }
@@ -179,7 +180,7 @@ void ForEachMarkedPage(JITDirtyBitmap& bitmap, std::size_t first_bitmap_page, st
     if (base[i] == 0)
       continue;
     if (clear_marked)
-      base[i] = 0;
+      std::atomic_ref<u8>(base[i]).store(0, std::memory_order_relaxed);
     fn(i);
   }
 }
@@ -276,6 +277,26 @@ void AuditUntrackedPages(Tracker& t, std::string_view context, s64 frame)
   }
 }
 
+void InvalidateModifiedJitCode(Tracker& t, u32 physical_address, const u8* live, const u8* mirror)
+{
+  if (!t.system)
+    return;
+  if (physical_address >= GC_ARAM_PHYSICAL &&
+      physical_address < GC_ARAM_PHYSICAL + DSP::ARAM_SIZE)
+  {
+    return;
+  }
+  const auto& memory = t.system->GetMemory();
+  u32 jit_physical = physical_address;
+  if (physical_address >= GC_FAKE_VMEM_PHYSICAL &&
+      physical_address < GC_FAKE_VMEM_PHYSICAL + memory.GetFakeVMemSize())
+  {
+    jit_physical = physical_address | 0x60000000u;
+  }
+  t.system->GetJitInterface().EraseBlocksForModifiedRange(jit_physical, live, mirror,
+                                                          static_cast<u32>(PAGE));
+}
+
 void CommitDirtyPages(Tracker& t, s64 frame)
 {
   t.last_commit_timings = {};
@@ -300,8 +321,9 @@ void CommitDirtyPages(Tracker& t, s64 frame)
                         [&](std::size_t i) {
                           ++t.counters.dirty_pages;
                           ++t.last_commit_timings.marked_pages;
-                          t.dirty_candidates.push_back(
-                              {area_base_page + i, area.alias + i * PAGE, mirror_base + i * PAGE});
+                          t.dirty_candidates.push_back({area_base_page + i, PhysicalOf(area, i),
+                                                        area.alias + i * PAGE,
+                                                        mirror_base + i * PAGE});
                         });
     }
     std::atomic_thread_fence(std::memory_order_release);
@@ -350,6 +372,7 @@ void CommitDirtyPages(Tracker& t, s64 frame)
         continue;
       ++t.last_commit_timings.changed_pages;
       const DirtyCandidate& candidate = t.dirty_candidates[i];
+      InvalidateModifiedJitCode(t, candidate.physical_address, candidate.live, candidate.mirror);
       if (u8* const undo = t.log->PrepareRecord(candidate.global_page))
       {
         t.undo_buffers[i] = undo;
@@ -426,6 +449,7 @@ void CommitDirtyPages(Tracker& t, s64 frame)
     if (!differs)
       return;
     ++t.last_commit_timings.changed_pages;
+    InvalidateModifiedJitCode(t, PhysicalOf(area, i), live, mirror);
     const auto record_start =
         profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (t.log->Record(t.area_first_page[a] + i, mirror))

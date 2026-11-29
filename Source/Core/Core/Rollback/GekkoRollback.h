@@ -113,6 +113,7 @@ bool ConsumePreciseVIGuardRequest();
 void ArmPreciseVITailFromGuard();
 bool IsPreciseVITailArmed();
 bool IsDeterminismDiagnosticsEnabled();
+bool IsRollbackPerformanceDiagnosticsEnabled();
 // Keeps a bounded history of host-subsystem writes into guest RAM for mismatch diagnostics.
 void RecordHostMemoryWrite(Core::System& system, std::string_view source, u32 address,
                            std::size_t size, u64 source_offset = 0);

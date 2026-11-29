@@ -1,79 +1,87 @@
-name: Publish Brawlback Dolphin Release
+name: Publish Brawlback Dolphin Stable
 
 on:
-  release:
-    types: [released]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: dolphin-stable-promotion
+  cancel-in-progress: false
 
 jobs:
   publish:
-    name: Upload Dolphin packages
-    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    name: Promote selected commit to stable
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    permissions:
-      actions: read
-      contents: write
-    concurrency:
-      group: dolphin-stable-${{ github.event.release.id }}
-      cancel-in-progress: false
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.event.release.tag_name }}
-    defaults:
-      run:
-        shell: bash
+      BUILD_SHA: ${{ github.sha }}
+
     steps:
-      - name: Find the successful build of the tagged commit
+      - name: Find successful platform builds
         id: build
+        shell: bash
         run: |
-          while true; do
-            run=$(gh run list --repo "$GH_REPO" --workflow ci.yml --event push --branch master \
-              --commit "$GITHUB_SHA" --limit 1 --json databaseId,status,conclusion \
+          set -euo pipefail
+          for attempt in {1..120}; do
+            run=$(gh run list --repo "$GH_REPO" --workflow ci.yml --event push \
+              --commit "$BUILD_SHA" --limit 1 --json databaseId,status,conclusion \
               --jq '.[] | [.databaseId, .status, .conclusion] | @tsv')
             read -r id status conclusion <<< "$run"
             if [[ "$status" == completed ]]; then
               if [[ "$conclusion" != success ]]; then
-                echo "Build $id ended with $conclusion. Rerun the build before retrying this release." >&2
+                echo "Build $id ended with $conclusion and cannot be promoted." >&2
                 exit 1
               fi
               echo "id=$id" >> "$GITHUB_OUTPUT"
-              break
+              exit 0
             fi
-            if [[ -z "$id" && $SECONDS -ge 300 ]]; then
-              echo "No master push build found for $GITHUB_SHA." >&2
+            if [[ -z "${id:-}" && $attempt -ge 10 ]]; then
+              echo "No master push build exists for $BUILD_SHA." >&2
               exit 1
             fi
-            echo "Waiting for the master build of $GITHUB_SHA."
+            echo "Waiting for the build of $BUILD_SHA (${status:-not started})."
             sleep 30
           done
+          echo "Timed out waiting for the build of $BUILD_SHA." >&2
+          exit 1
 
-      - name: Download platform packages
+      - name: Download all platform packages
         env:
           RUN_ID: ${{ steps.build.outputs.id }}
+        shell: bash
         run: |
+          set -euo pipefail
           gh run download "$RUN_ID" --repo "$GH_REPO" --dir packages \
             --name Brawlback-Dolphin-Windows-x86_64 \
             --name Brawlback-Dolphin-macOS-x86_64 \
             --name Brawlback-Dolphin-Linux-x86_64
+          test -s packages/Brawlback-Dolphin-Windows-x86_64/Brawlback-Dolphin-Windows-x86_64.zip
+          test -s packages/Brawlback-Dolphin-macOS-x86_64/Brawlback-Dolphin-macOS-x86_64.zip
+          test -s packages/Brawlback-Dolphin-Linux-x86_64/Brawlback-Dolphin-Linux-x86_64.zip
 
-      - name: Verify checksums and attach packages to the release
-        working-directory: packages
+      - name: Publish stable release
+        shell: bash
         run: |
-          assets=$(gh release view --repo "$GH_REPO" --json assets -- "$RELEASE_TAG")
-          upload=()
-          for platform in Windows macOS Linux; do
-            package="Brawlback-Dolphin-${platform}-x86_64"
-            archive="$package.zip"
-            (cd "$package" && test -s "$archive" && sha256sum "$archive" | diff --strip-trailing-cr "$archive.sha256" -)
-            for file in "$package/$archive" "$package/$archive.sha256"; do
-              read -r digest _ < <(sha256sum "$file")
-              if ! jq -e --arg name "${file##*/}" --arg digest "sha256:$digest" \
-                'any(.assets[]; .name == $name and .digest == $digest)' <<< "$assets" > /dev/null; then
-                upload+=("$file")
-              fi
-            done
-          done
-          if (( ${#upload[@]} )); then
-            gh release upload --repo "$GH_REPO" --clobber -- "$RELEASE_TAG" "${upload[@]}"
+          set -euo pipefail
+          packages=(
+            packages/Brawlback-Dolphin-Windows-x86_64/Brawlback-Dolphin-Windows-x86_64.zip
+            packages/Brawlback-Dolphin-macOS-x86_64/Brawlback-Dolphin-macOS-x86_64.zip
+            packages/Brawlback-Dolphin-Linux-x86_64/Brawlback-Dolphin-Linux-x86_64.zip
+          )
+          printf 'Manually promoted from commit `%s`.\n' "$BUILD_SHA" > release-notes.md
+          if gh release view stable --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/stable" \
+              -f sha="$BUILD_SHA" -F force=true >/dev/null
+            gh release upload stable --repo "$GH_REPO" --clobber "${packages[@]}"
+            gh release edit stable --repo "$GH_REPO" --title "Brawlback Dolphin Stable" \
+              --notes-file release-notes.md --latest=false
+          else
+            gh release create stable --repo "$GH_REPO" "${packages[@]}" \
+              --target "$BUILD_SHA" --title "Brawlback Dolphin Stable" \
+              --notes-file release-notes.md --latest=false
           fi
