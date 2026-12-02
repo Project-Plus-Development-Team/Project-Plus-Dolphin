@@ -854,6 +854,56 @@ void MainWindow::OnFullscreenBootSizeChanged(int width, int height)
   TryCompleteFullscreenBoot();
 }
 
+void MainWindow::ReconcileFullscreenBootState(bool allow_windowed_fallback)
+{
+  if (!m_pending_fullscreen_boot)
+    return;
+
+  // Some Linux window managers apply showFullScreen() without delivering a WindowStateChange or
+  // Resize event to the render widget. Inspect the resulting widget state after returning to the
+  // event loop so managed --batch launches cannot wait forever for notifications that never come.
+  const bool fullscreen = m_render_widget->isFullScreen();
+  const qreal dpr = m_render_widget->devicePixelRatioF();
+  const int width = qRound(m_render_widget->width() * dpr);
+  const int height = qRound(m_render_widget->height() * dpr);
+
+  if (fullscreen)
+    m_fullscreen_boot_state_observed = true;
+  // On the immediate reconciliation, retain the original requirement that Qt report a resize.
+  // Only infer the final size after the window manager has had a full second to settle.
+  if (allow_windowed_fallback && width > 0 && height > 0)
+  {
+    m_fullscreen_boot_width = width;
+    m_fullscreen_boot_height = height;
+    m_fullscreen_boot_size_observed = true;
+  }
+
+  INFO_LOG_FMT(VIDEO,
+               "Fullscreen boot: reconciled Qt state (fullscreen={}, surface={}x{}, "
+               "state_seen={}, size_seen={}, fallback={})",
+               fullscreen, width, height, m_fullscreen_boot_state_observed,
+               m_fullscreen_boot_size_observed, allow_windowed_fallback);
+  TryCompleteFullscreenBoot();
+
+  if (!m_pending_fullscreen_boot || !allow_windowed_fallback)
+    return;
+  if (m_fullscreen_boot_state_observed && m_fullscreen_boot_size_observed)
+    return;
+
+  // A broken or non-compliant window manager must not prevent the game from starting. Cancel the
+  // unfinished transition and boot in a normal visible window; fullscreen can still be requested
+  // after the graphics backend is initialized.
+  WARN_LOG_FMT(VIDEO,
+               "Fullscreen boot: window manager did not provide a usable fullscreen surface; "
+               "starting in a normal window instead");
+  auto parameters = std::move(m_pending_fullscreen_boot);
+  m_fullscreen_boot_state_observed = false;
+  m_fullscreen_boot_size_observed = false;
+  m_fullscreen_boot_completion_scheduled = false;
+  m_render_widget->showNormal();
+  BootGame(std::move(parameters));
+}
+
 void MainWindow::TryCompleteFullscreenBoot()
 {
   if (!m_pending_fullscreen_boot || !m_fullscreen_boot_state_observed ||
@@ -1475,6 +1525,8 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
     m_fullscreen_boot_size_observed = false;
     m_fullscreen_boot_completion_scheduled = false;
     FullScreen();
+    QTimer::singleShot(0, this, [this] { ReconcileFullscreenBootState(false); });
+    QTimer::singleShot(1000, this, [this] { ReconcileFullscreenBootState(true); });
     return;
   }
 
@@ -2716,8 +2768,7 @@ void MainWindow::StartManagedNetPlay()
   const bool ticket_realtime_desync_check =
       realtime_desync_it != ticket.end() && realtime_desync_it->second.is<bool>() &&
       realtime_desync_it->second.get<bool>();
-  m_managed_session->realtime_desync_check =
-      ticket_realtime_desync_check || Config::Get(Config::NETPLAY_ROLLBACK_REALTIME_DESYNC_CHECK);
+  m_managed_session->realtime_desync_check = ticket_realtime_desync_check;
   const auto remote_ram_match_it = ticket.find("remote_ram_match");
   m_managed_session->remote_ram_match = remote_ram_match_it != ticket.end() &&
                                         remote_ram_match_it->second.is<bool>() &&

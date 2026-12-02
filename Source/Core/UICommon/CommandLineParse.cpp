@@ -99,6 +99,9 @@ std::unique_ptr<optparse::OptionParser> CreateParser(ParserOptions options)
       .metavar("<file>")
       .type("string")
       .help("Refresh Dolphin's game list, export it as JSON, and exit");
+  parser->add_option("--brawlback-controller-settings")
+      .action("store_true")
+      .help("Open Dolphin directly to the controller settings panel");
   parser->add_option("--brawlback-game-path")
       .action("append")
       .metavar("<directory>")

@@ -71,8 +71,11 @@ jobs:
         archive=Brawlback-Dolphin-Windows-x86_64.zip
         mkdir -p build/package/Dolphin build/uploads
         cp -a Binary/x64/. build/package/Dolphin/
+        rm -rf build/package/Dolphin/user build/package/Dolphin/User
         mkdir -p build/package/Dolphin/User
         cp -a Data/user/. build/package/Dolphin/User/
+        test ! -e build/package/Dolphin/User/Config/Dolphin.ini
+        test ! -e build/package/Dolphin/User/Config/GCPadNew.ini
         (cd build/package && cmake -E tar cf "../uploads/$archive" --format=zip Dolphin)
     - name: Upload Dolphin ZIP
       uses: actions/upload-artifact@v4
