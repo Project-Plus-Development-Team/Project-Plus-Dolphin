@@ -95,6 +95,7 @@ public:
   QMenu* createPopupMenu() override;
 
   void ShowTriforceWindow();
+  void ShowControllersWindow();
 
 signals:
   void ReadOnlyModeChanged(bool read_only);
@@ -170,6 +171,7 @@ private:
   void ConnectFullscreenBootSignals();
   void OnFullscreenBootStateChanged(bool fullscreen);
   void OnFullscreenBootSizeChanged(int width, int height);
+  void ReconcileFullscreenBootState(bool allow_windowed_fallback);
   void TryCompleteFullscreenBoot();
   void ShowRenderWidget();
   void HideRenderWidget(bool reinit = true, bool is_exit = false);
@@ -177,7 +179,6 @@ private:
   void ShowSettingsWindow();
   void ShowGeneralWindow();
   void ShowAudioWindow();
-  void ShowControllersWindow();
   void ShowGraphicsWindow();
   void ShowFreeLookWindow();
   void ShowAboutDialog();
